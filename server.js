@@ -141,11 +141,20 @@ const server = http.createServer((req, res) => {
         const event = JSON.parse(body);
         if (event.type === 'realtime.call.incoming') {
           const callId = event.data.call_id;
-          const calledNumber = event.data.to || event.data.phone_number || '';
-          console.log('Incoming call:', callId, 'to', calledNumber);
+          // Try multiple places for the called number
+          let calledNumber = event.data.to || event.data.phone_number || '';
+          if (!calledNumber && event.data.sip_headers) {
+            const toHeader = event.data.sip_headers.find(h => h.name === 'To' || h.name === 'to');
+            if (toHeader) calledNumber = toHeader.value || '';
+          }
+          // Extract just +digits
+          const match = (calledNumber || '').match(/\+\d+/);
+          const cleanNumber = match ? match[0] : calledNumber;
+          console.log('Incoming call:', callId, 'raw:', calledNumber, 'clean:', cleanNumber);
+          console.log('Full event data:', JSON.stringify(event.data).slice(0, 500));
 
           const prompts = loadPrompts();
-          const prompt = prompts[calledNumber] || DEFAULT_PROMPT;
+          const prompt = prompts[cleanNumber] || prompts[calledNumber] || DEFAULT_PROMPT;
 
           let transcript = '';
           let smsSent = false;
