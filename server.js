@@ -13,15 +13,11 @@ const YOUR_MOBILE_NUMBER = process.env.YOUR_MOBILE_NUMBER;
 const TRANSFER_NUMBER = process.env.TRANSFER_NUMBER || YOUR_MOBILE_NUMBER;
 
 const CALLS_FILE = path.join('/tmp', 'calls.json');
+const PROMPTS_FILE = path.join('/tmp', 'prompts.json');
 
 function loadCalls() {
-  try {
-    return JSON.parse(fs.readFileSync(CALLS_FILE, 'utf8'));
-  } catch {
-    return [];
-  }
+  try { return JSON.parse(fs.readFileSync(CALLS_FILE, 'utf8')); } catch { return []; }
 }
-
 function saveCall(call) {
   const calls = loadCalls();
   calls.unshift(call);
@@ -29,7 +25,16 @@ function saveCall(call) {
   fs.writeFileSync(CALLS_FILE, JSON.stringify(calls, null, 2));
 }
 
-const RECEPTIONIST_PROMPT = `You are a professional AI receptionist for CDS Call Services.
+function loadPrompts() {
+  try { return JSON.parse(fs.readFileSync(PROMPTS_FILE, 'utf8')); } catch { return {}; }
+}
+function savePrompt(number, prompt) {
+  const prompts = loadPrompts();
+  prompts[number] = prompt;
+  fs.writeFileSync(PROMPTS_FILE, JSON.stringify(prompts, null, 2));
+}
+
+const DEFAULT_PROMPT = `You are a professional AI receptionist for CDS Call Services.
 
 Opening (always say this first):
 "Hi, you've reached CDS Call Services. This is an AI receptionist and this call is recorded. How can I help you today?"
@@ -59,7 +64,6 @@ function sendSms(to, body) {
   if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) return;
   const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString('base64');
   const postData = `To=${encodeURIComponent(to)}&From=${encodeURIComponent(TWILIO_FROM_NUMBER)}&Body=${encodeURIComponent(body)}`;
-
   const req = https.request({
     hostname: 'api.twilio.com',
     path: `/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`,
@@ -93,37 +97,42 @@ function transferCall(callId) {
 }
 
 const server = http.createServer((req, res) => {
+  // Portal
   if (req.url === '/' || req.url === '/portal') {
     const calls = loadCalls();
-    const html = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>CDS Call Services Portal</title>
-        <style>
-          body { font-family: system-ui, sans-serif; margin: 40px; background: #f8f9fa; }
-          h1 { color: #1a365d; }
-          .call { background: white; padding: 16px; margin: 12px 0; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-          .time { color: #666; font-size: 0.9em; }
-          .summary { margin-top: 8px; white-space: pre-wrap; }
-        </style>
-      </head>
-      <body>
-        <h1>CDS Call Services</h1>
-        <p>Recent calls</p>
-        ${calls.length === 0 ? '<p>No calls yet.</p>' : calls.map(c => `
-          <div class="call">
-            <div class="time">${c.time}</div>
-            <div class="summary">${c.summary || 'No summary'}</div>
-          </div>
-        `).join('')}
-      </body>
-      </html>
-    `;
-    res.writeHead(200, { 'Content-Type': 'text/html' });
+    const html = `<!DOCTYPE html><html><head><title>CDS Portal</title>
+      <style>body{font-family:system-ui;margin:40px;background:#f8f9fa;}h1{color:#1a365d;}.call{background:white;padding:16px;margin:12px 0;border-radius:8px;}</style>
+      </head><body><h1>CDS Call Services</h1><p>Recent calls</p>
+      ${calls.length===0?'<p>No calls yet.</p>':calls.map(c=>`<div class="call"><div>${c.time}</div><div style="white-space:pre-wrap;margin-top:8px;">${c.summary||'No summary'}</div></div>`).join('')}
+      </body></html>`;
+    res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(html);
   }
 
+  // Set prompt for a number (called by the bot during onboarding)
+  if (req.method === 'POST' && req.url === '/set-prompt') {
+    let body = '';
+    req.on('data', c => body += c);
+    req.on('end', () => {
+      try {
+        const { number, prompt } = JSON.parse(body);
+        if (number && prompt) {
+          savePrompt(number, prompt);
+          res.writeHead(200);
+          res.end('ok');
+        } else {
+          res.writeHead(400);
+          res.end('missing number or prompt');
+        }
+      } catch (e) {
+        res.writeHead(400);
+        res.end('bad json');
+      }
+    });
+    return;
+  }
+
+  // Webhook from Grok
   if (req.method === 'POST' && req.url === '/webhook') {
     let body = '';
     req.on('data', chunk => body += chunk);
@@ -132,7 +141,11 @@ const server = http.createServer((req, res) => {
         const event = JSON.parse(body);
         if (event.type === 'realtime.call.incoming') {
           const callId = event.data.call_id;
-          console.log('Incoming call:', callId);
+          const calledNumber = event.data.to || event.data.phone_number || '';
+          console.log('Incoming call:', callId, 'to', calledNumber);
+
+          const prompts = loadPrompts();
+          const prompt = prompts[calledNumber] || DEFAULT_PROMPT;
 
           let transcript = '';
           let smsSent = false;
@@ -147,12 +160,12 @@ const server = http.createServer((req, res) => {
               type: 'session.update',
               session: {
                 voice: 'eve',
-                instructions: RECEPTIONIST_PROMPT,
+                instructions: prompt,
                 turn_detection: { type: 'server_vad' }
               }
             }));
             ws.send(JSON.stringify({ type: 'response.create' }));
-            console.log('Session started');
+            console.log('Session started with', prompts[calledNumber] ? 'custom' : 'default', 'prompt');
           });
 
           ws.on('message', (data) => {
@@ -163,26 +176,19 @@ const server = http.createServer((req, res) => {
               smsSent = true;
               const summary = transcript.replace(/SUMMARY_READY/g, '').replace(/TRANSFER_NOW/g, '').trim();
               sendSms(YOUR_MOBILE_NUMBER, `CDS Call Summary:\n${summary}`);
-              saveCall({
-                time: new Date().toLocaleString(),
-                summary: summary,
-                callId: callId
-              });
-              console.log('SMS + portal log saved');
+              saveCall({ time: new Date().toLocaleString(), summary, callId, number: calledNumber });
+              console.log('SMS + log saved');
             }
 
             if (!transferred && transcript.includes('TRANSFER_NOW')) {
               transferred = true;
-              console.log('Transferring call...');
               transferCall(callId);
             }
           });
 
-          ws.on('error', (err) => console.error('WS error:', err));
+          ws.on('error', err => console.error('WS error:', err));
         }
-      } catch (e) {
-        console.error(e);
-      }
+      } catch (e) { console.error(e); }
       res.writeHead(200);
       res.end('ok');
     });
@@ -193,4 +199,4 @@ const server = http.createServer((req, res) => {
   res.end();
 });
 
-server.listen(PORT, () => console.log(`Server + portal running on port ${PORT}`));
+server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
