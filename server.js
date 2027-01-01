@@ -12,7 +12,7 @@ const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_FROM_NUMBER = process.env.TWILIO_FROM_NUMBER || '+14642498042';
 const DEFAULT_SUMMARY_MOBILE = process.env.YOUR_MOBILE_NUMBER;
 const TRANSFER_NUMBER = process.env.TRANSFER_NUMBER || DEFAULT_SUMMARY_MOBILE;
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'cstratul71@gmail.com';
+const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'cstratulat71@gmail.com';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'changeme123';
 
 const DATA_FILE = path.join('/tmp', 'customers.json');
