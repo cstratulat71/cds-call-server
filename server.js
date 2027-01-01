@@ -123,7 +123,13 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (path === '/login' && req.method === 'POST') {
-    const body = await parseBody(req);
+    let body = {};
+    if ((req.headers['content-type'] || '').includes('application/json')) {
+      body = await parseBody(req);
+    } else {
+      const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
+      raw.split('&').forEach(p => { const [k,v] = p.split('='); body[decodeURIComponent(k)] = decodeURIComponent(v||''); });
+    }
     const users = loadUsers();
     const user = users[body.email];
     if (user && user.password === hash(body.password)) {
