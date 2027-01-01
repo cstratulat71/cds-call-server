@@ -18,74 +18,229 @@ const SHORT_SUMMARY_MAX_CHARS = 280;
 const XAI_SUMMARY_TIMEOUT_MS = 15000;
 const MISSED_CALL_SUMMARY = 'Missed/hung up - no message';
 
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://vinspzmssigbpjjrwxgg.supabase.co';
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE;
-const DATA_FILE = path.join(process.cwd(), 'customers.json'); // fallback
-const USERS_FILE = path.join(process.cwd(), 'users.json');
+const DEFAULT_SUPABASE_URL = 'https://vinspzmssigbpjjrwxgg.supabase.co';
+const DATA_FILE = path.join(process.cwd(), 'customers.json'); // local fallback only
 const SESSIONS = new Map();
 const ACTIVE_CALLS = new Map();
+const CUSTOMER_LOCKS = new Map();
 
+function supabaseUrl() {
+  return process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL;
+}
+function supabaseKey() {
+  return process.env.SUPABASE_SERVICE_ROLE || '';
+}
+function supabaseEnabled() {
+  return Boolean(supabaseKey());
+}
+function adminEmail() {
+  return String(process.env.ADMIN_EMAIL || 'cstratulat71@gmail.com').trim().toLowerCase();
+}
+function adminPassword() {
+  return process.env.ADMIN_PASSWORD || '';
+}
+function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+function sbHeaders(extra = {}) {
+  const key = supabaseKey();
+  return { apikey: key, Authorization: `Bearer ${key}`, ...extra };
+}
+async function readResponseBody(res) {
+  try { return await res.text(); } catch { return ''; }
+}
 
 async function sbGet(number) {
-  try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?number=eq.${encodeURIComponent(number)}`, {
-      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-    });
-    const rows = await res.json();
-    return rows[0]?.data || null;
-  } catch { return null; }
+  const res = await fetch(`${supabaseUrl()}/rest/v1/customers?number=eq.${encodeURIComponent(number)}&select=number,data`, {
+    headers: sbHeaders()
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    console.error('Supabase sbGet failed', res.status, body);
+    throw new Error(`Supabase read failed (${res.status})`);
+  }
+  let rows;
+  try { rows = JSON.parse(body || '[]'); } catch (err) {
+    console.error('Supabase sbGet parse failed', err.message || err, body);
+    throw new Error('Supabase read failed (invalid JSON)');
+  }
+  if (!Array.isArray(rows)) {
+    console.error('Supabase sbGet unexpected payload', body);
+    throw new Error('Supabase read failed (unexpected payload)');
+  }
+  return rows[0]?.data || null;
 }
 async function sbSet(number, data) {
-  try {
-    await fetch(`${SUPABASE_URL}/rest/v1/customers`, {
-      method: 'POST',
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-        'Content-Type': 'application/json',
-        Prefer: 'resolution=merge-duplicates'
-      },
-      body: JSON.stringify({ number, data })
-    });
-  } catch (e) { console.error('Supabase write failed', e); }
+  const res = await fetch(`${supabaseUrl()}/rest/v1/customers?on_conflict=number`, {
+    method: 'POST',
+    headers: sbHeaders({
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates,return=minimal'
+    }),
+    body: JSON.stringify({ number, data })
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    console.error('Supabase write failed', res.status, body);
+    throw new Error(`Supabase write failed (${res.status})`);
+  }
 }
 async function sbAll() {
-  try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?select=number,data`, {
-      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
-    });
-    const rows = await res.json();
-    const out = {};
-    for (const r of rows) out[r.number] = r.data || {};
-    return out;
-  } catch { return {}; }
+  const res = await fetch(`${supabaseUrl()}/rest/v1/customers?select=number,data`, {
+    headers: sbHeaders()
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    console.error('Supabase sbAll failed', res.status, body);
+    throw new Error(`Supabase read failed (${res.status})`);
+  }
+  let rows;
+  try { rows = JSON.parse(body || '[]'); } catch (err) {
+    console.error('Supabase sbAll parse failed', err.message || err, body);
+    throw new Error('Supabase read failed (invalid JSON)');
+  }
+  if (!Array.isArray(rows)) {
+    console.error('Supabase sbAll unexpected payload', body);
+    throw new Error('Supabase read failed (unexpected payload)');
+  }
+  const out = {};
+  for (const r of rows) out[r.number] = r.data || {};
+  return out;
 }
 
-async function loadJSON(file, fallback) {
-  if (file.includes('customers')) {
-    const all = await sbAll();
-    if (Object.keys(all).length) return all;
-  }
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+function loadLocalCustomers() {
+  try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); } catch { return {}; }
 }
-async function saveJSON(file, data) {
-  if (file.includes('customers')) {
-    for (const [num, obj] of Object.entries(data)) {
-      await sbSet(num, obj);
+function saveLocalCustomers(data) {
+  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+}
+async function loadCustomers() {
+  if (supabaseEnabled()) return sbAll();
+  return loadLocalCustomers();
+}
+async function loadCustomer(number) {
+  if (!number) return null;
+  if (supabaseEnabled()) return sbGet(number);
+  const all = loadLocalCustomers();
+  return all[number] || null;
+}
+async function saveCustomer(number, data) {
+  if (!number) throw new Error('missing number');
+  const payload = data && typeof data === 'object' ? data : {};
+  if (supabaseEnabled()) {
+    await sbSet(number, payload);
+    return;
+  }
+  const all = loadLocalCustomers();
+  all[number] = payload;
+  saveLocalCustomers(all);
+}
+async function withCustomerLock(number, fn) {
+  const previous = CUSTOMER_LOCKS.get(number) || Promise.resolve();
+  let release;
+  const current = new Promise(resolve => { release = resolve; });
+  const queued = previous.then(() => current, () => current);
+  CUSTOMER_LOCKS.set(number, queued);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (CUSTOMER_LOCKS.get(number) === queued) CUSTOMER_LOCKS.delete(number);
+  }
+}
+async function updateCustomer(number, mutator) {
+  return withCustomerLock(number, async () => {
+    const existing = (await loadCustomer(number)) || {};
+    const current = {
+      ...existing,
+      calls: Array.isArray(existing.calls) ? existing.calls.slice() : []
+    };
+    const next = (await mutator(current)) || current;
+    await saveCustomer(number, next);
+    return next;
+  });
+}
+
+function hash(pw) { return crypto.createHash('sha256').update(String(pw || '')).digest('hex'); }
+function hashPassword(pw) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(pw || ''), salt, 32).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a || ''));
+  const right = Buffer.from(String(b || ''));
+  if (left.length !== right.length) return false;
+  return crypto.timingSafeEqual(left, right);
+}
+function verifyPassword(pw, stored) {
+  if (!stored || pw == null) return false;
+  const value = String(stored);
+  if (value.startsWith('scrypt$')) {
+    const parts = value.split('$');
+    if (parts.length !== 3 || !parts[1] || !parts[2]) return false;
+    const derived = crypto.scryptSync(String(pw), parts[1], 32);
+    let expected;
+    try { expected = Buffer.from(parts[2], 'hex'); } catch { return false; }
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  return safeEqual(hash(pw), value);
+}
+function verifyAdminPassword(pw) {
+  const expected = adminPassword();
+  if (!expected) return false;
+  return safeEqual(String(pw || ''), expected);
+}
+function customerLogin(data) {
+  const login = data && data.login;
+  if (!login || typeof login !== 'object') return null;
+  const email = normalizeEmail(login.email);
+  if (!email) return null;
+  return {
+    email,
+    password_hash: login.password_hash || login.password || '',
+    role: 'customer'
+  };
+}
+async function findCustomerByLoginEmail(email) {
+  const wanted = normalizeEmail(email);
+  if (!wanted) return null;
+  const customers = await loadCustomers();
+  for (const [number, data] of Object.entries(customers || {})) {
+    const login = customerLogin(data);
+    if (login && login.email === wanted) {
+      return { number, data: data || {}, login };
     }
   }
-  try { fs.writeFileSync(file, JSON.stringify(data, null, 2)); } catch {}
+  return null;
 }
-function hash(pw) { return crypto.createHash('sha256').update(pw).digest('hex'); }
-function loadUsers() {
-  const users = loadJSON(USERS_FILE, {});
-  if (!users['cstratulat71@gmail.com']) {
-    users['cstratulat71@gmail.com'] = { password: hash(process.env.ADMIN_PASSWORD || 'changeme'), role: 'admin', name: 'Admin' };
-    saveJSON(USERS_FILE, users);
+async function getUserByEmail(email) {
+  const wanted = normalizeEmail(email);
+  if (!wanted) return null;
+  if (wanted === adminEmail()) {
+    if (!adminPassword()) return null;
+    return { email: wanted, role: 'admin', name: 'Admin' };
   }
-  return users;
+  const match = await findCustomerByLoginEmail(wanted);
+  if (!match) return null;
+  return {
+    email: match.login.email,
+    role: 'customer',
+    number: match.number,
+    name: (match.data && match.data.business_name) || match.login.email,
+    password_hash: match.login.password_hash
+  };
 }
-function saveUsers(u) { saveJSON(USERS_FILE, u); }
+function logStartupWarnings() {
+  if (!supabaseEnabled()) {
+    console.warn('WARNING: SUPABASE_SERVICE_ROLE is missing. Falling back to local customers.json. This is for local development only; Render restarts wipe local files. Set SUPABASE_SERVICE_ROLE (and SUPABASE_URL) on Render.');
+  }
+  if (!adminPassword()) {
+    console.warn('WARNING: ADMIN_PASSWORD is not set. Admin login is disabled.');
+  }
+}
 function createSession(email) {
   const token = crypto.randomBytes(24).toString('hex');
   SESSIONS.set(token, { email, created: Date.now() });
@@ -407,27 +562,27 @@ function attachRecordingToData(data, { number, recordingSid, callSid, callStartM
   return { attached: true, created: true, index: 0 };
 }
 async function savePortalCall(number, summary, extra = {}) {
-  const data = await loadJSON(DATA_FILE, {});
-  if (!data[number]) data[number] = { calls: [] };
-  if (!data[number].calls) data[number].calls = [];
   const started = extra.timeIso ? new Date(extra.timeIso) : new Date();
   const timeIso = Number.isNaN(started.getTime()) ? new Date().toISOString() : started.toISOString();
   const time = extra.time || new Date(timeIso).toLocaleString();
   const transcript = extra.transcript != null ? stripCallTokens(extra.transcript) : '';
-  const latest = data[number].calls[0];
-  const latestMs = callEntryTimeMs(latest);
-  const startMs = Date.parse(timeIso) || Date.now();
-  if (latest && latest.summary === '(no summary)' && latestMs && Math.abs(startMs - latestMs) <= MATCH_WINDOW_MS) {
-    latest.summary = summary;
-    latest.transcript = transcript;
-    latest.time = time;
-    latest.timeIso = timeIso;
-    console.log('Filled summary onto existing recording entry for', number);
-  } else {
-    data[number].calls.unshift({ time, timeIso, summary, transcript, recording: '' });
-  }
-  if (data[number].calls.length > 100) data[number].calls.length = 100;
-  await await saveJSON(DATA_FILE, data);
+  await updateCustomer(number, customer => {
+    if (!customer.calls) customer.calls = [];
+    const latest = customer.calls[0];
+    const latestMs = callEntryTimeMs(latest);
+    const startMs = Date.parse(timeIso) || Date.now();
+    if (latest && latest.summary === '(no summary)' && latestMs && Math.abs(startMs - latestMs) <= MATCH_WINDOW_MS) {
+      latest.summary = summary;
+      latest.transcript = transcript;
+      latest.time = time;
+      latest.timeIso = timeIso;
+      console.log('Filled summary onto existing recording entry for', number);
+    } else {
+      customer.calls.unshift({ time, timeIso, summary, transcript, recording: '' });
+    }
+    if (customer.calls.length > 100) customer.calls.length = 100;
+    return customer;
+  });
   console.log('Saved call entry for', number, 'at', timeIso);
   scheduleRecordingLookup(number);
 }
@@ -455,18 +610,16 @@ async function lookupAndAttachRecordings(number) {
         console.log('Recording', rec.sid, 'not completed yet:', rec.status);
         continue;
       }
-      const data = await loadJSON(DATA_FILE, {});
-      const result = attachRecordingToData(data, {
+      const attached = await attachRecordingForNumber({
         number,
         recordingSid: rec.sid,
         callSid: call.sid,
         callStartMs: startMs
       });
-      if (result.attached) {
-        await saveJSON(DATA_FILE, data);
-        console.log('Attached recording', rec.sid, 'call', call.sid, 'to', number, result.created ? '(new entry)' : '(matched entry)');
+      if (attached.attached) {
+        console.log('Attached recording', rec.sid, 'call', call.sid, 'to', number, attached.created ? '(new entry)' : '(matched entry)');
       } else {
-        console.log('Skipped recording', rec.sid, 'for', number, '-', result.reason);
+        console.log('Skipped recording', rec.sid, 'for', number, '-', attached.reason);
       }
     }
   }
@@ -517,8 +670,25 @@ function streamTwilioRecording(recordingSid, clientRes, redirectsLeft = 3, media
   req.end();
 }
 
-function layout(title, content, email) {
-  const users = loadUsers(); const isAdmin = email && users[email] && users[email].role === 'admin'; const nav = email ? `<nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a>${isAdmin?'<a href="/customers">Customers</a>':''}<a href="/change-password">Password</a><a href="/logout">Log out</a></nav>` : '';
+async function attachRecordingForNumber({ number, recordingSid, callSid, callStartMs }) {
+  const all = await loadCustomers();
+  if (recordingAlreadyAttached(all, recordingSid)) return { attached: false, reason: 'duplicate' };
+  return withCustomerLock(number, async () => {
+    const latestAll = await loadCustomers();
+    if (recordingAlreadyAttached(latestAll, recordingSid)) return { attached: false, reason: 'duplicate' };
+    const fresh = (await loadCustomer(number)) || latestAll[number] || { calls: [] };
+    latestAll[number] = {
+      ...fresh,
+      calls: Array.isArray(fresh.calls) ? fresh.calls.slice() : []
+    };
+    const result = attachRecordingToData(latestAll, { number, recordingSid, callSid, callStartMs });
+    if (result.attached) await saveCustomer(number, latestAll[number]);
+    return result;
+  });
+}
+
+function layout(title, content, email, user) {
+  const isAdmin = !!(email && user && user.role === 'admin'); const nav = email ? `<nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a>${isAdmin?'<a href="/customers">Customers</a>':''}<a href="/change-password">Password</a><a href="/logout">Log out</a></nav>` : '';
   return `<!DOCTYPE html><html><head><title>${title} — CDS</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
@@ -552,6 +722,7 @@ function layout(title, content, email) {
 }
 
 const server = http.createServer(async (req, res) => {
+  try {
   const url = new URL(req.url, `http://${req.headers.host}`);
   const path = url.pathname;
   const cookie = req.headers.cookie || '';
@@ -575,10 +746,22 @@ const server = http.createServer(async (req, res) => {
       const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
       raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
     }
-    const users = loadUsers();
-    const user = users[body.email];
-    if (user && user.password === hash(body.password)) {
-      const t = createSession(body.email);
+    const email = normalizeEmail(body.email);
+    let loggedIn = false;
+    if (email && email === adminEmail()) {
+      if (!adminPassword()) {
+        console.warn('WARNING: ADMIN_PASSWORD is not set. Admin login is disabled.');
+      } else if (verifyAdminPassword(body.password)) {
+        loggedIn = true;
+      }
+    } else if (email) {
+      const user = await getUserByEmail(email);
+      if (user && user.role === 'customer' && verifyPassword(body.password, user.password_hash)) {
+        loggedIn = true;
+      }
+    }
+    if (loggedIn) {
+      const t = createSession(email);
       res.writeHead(302, { Location: '/portal', 'Set-Cookie': `session=${t}; Path=/; HttpOnly; Max-Age=604800` });
       return res.end();
     }
@@ -596,20 +779,32 @@ const server = http.createServer(async (req, res) => {
     const body = await parseBody(req);
     const { number, prompt, summary_mobile, summary_email, transfer_number, email, password, business_name } = body;
     if (!number) { res.writeHead(400); return res.end('missing number'); }
-    const data = await loadJSON(DATA_FILE, {});
-    data[number] = {
-      prompt: prompt || DEFAULT_PROMPT,
-      summary_mobile: summary_mobile || DEFAULT_SUMMARY_MOBILE,
-      summary_email: summary_email || '',
-      transfer_number: transfer_number || TRANSFER_NUMBER,
-      business_name: business_name || '',
-      calls: data[number]?.calls || []
-    };
-    await saveJSON(DATA_FILE, data);
-    if (email && password) {
-      const users = loadUsers();
-      users[email] = { password: hash(password), role: 'customer', number, name: business_name || email };
-      saveUsers(users);
+    try {
+      await updateCustomer(number, existing => {
+        const next = {
+          ...existing,
+          prompt: prompt || DEFAULT_PROMPT,
+          summary_mobile: summary_mobile || DEFAULT_SUMMARY_MOBILE,
+          summary_email: summary_email || '',
+          transfer_number: transfer_number || TRANSFER_NUMBER,
+          business_name: business_name || '',
+          calls: existing.calls || []
+        };
+        if (email && password) {
+          next.login = {
+            email: normalizeEmail(email),
+            password_hash: hashPassword(password),
+            role: 'customer'
+          };
+        } else if (existing.login) {
+          next.login = existing.login;
+        }
+        return next;
+      });
+    } catch (err) {
+      console.error('set-prompt save failed', err.message || err);
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      return res.end('save failed');
     }
     res.writeHead(200); return res.end('ok');
   }
@@ -634,8 +829,7 @@ const server = http.createServer(async (req, res) => {
       }
       const match = (calledNumber || '').match(/\+\d+/);
       const cleanNumber = match ? match[0] : calledNumber;
-      const data = await loadJSON(DATA_FILE, {});
-      const customer = data[cleanNumber] || {};
+      const customer = (await loadCustomer(cleanNumber)) || {};
       const prompt = customer.prompt || DEFAULT_PROMPT;
       const summaryMobile = customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
       const transferTo = customer.transfer_number || TRANSFER_NUMBER;
@@ -661,7 +855,7 @@ const server = http.createServer(async (req, res) => {
         try {
           if (endedEarly && !callerText) {
             console.log('Call ended with no caller speech', callId, cleanNumber);
-            savePortalCall(cleanNumber, MISSED_CALL_SUMMARY, { transcript: fullTranscript, timeIso });
+            await savePortalCall(cleanNumber, MISSED_CALL_SUMMARY, { transcript: fullTranscript, timeIso });
             return;
           }
           let shortSummary = '';
@@ -675,7 +869,7 @@ const server = http.createServer(async (req, res) => {
           const smsBody = formatSmsBody(businessName, shortSummary, endedEarly);
           console.log('Sending short summary SMS', { callId, number: cleanNumber, endedEarly: !!endedEarly, chars: smsBody.length });
           sendSms(summaryMobile, smsBody, cleanNumber);
-          savePortalCall(cleanNumber, portalSummary, { transcript: fullTranscript, timeIso });
+          await savePortalCall(cleanNumber, portalSummary, { transcript: fullTranscript, timeIso });
         } finally {
           ACTIVE_CALLS.delete(callId);
         }
@@ -735,15 +929,13 @@ const server = http.createServer(async (req, res) => {
         if (!number) {
           console.log('Could not extract E.164 number from Twilio call', body.CallSid, call.to);
         } else {
-          const data = await loadJSON(DATA_FILE, {});
-          const result = attachRecordingToData(data, {
+          const result = await attachRecordingForNumber({
             number,
             recordingSid: body.RecordingSid,
             callSid: body.CallSid,
             callStartMs
           });
           if (result.attached) {
-            await saveJSON(DATA_FILE, data);
             console.log('Attached recording', body.RecordingSid, 'to', number, result.created ? '(new entry)' : '(matched entry)');
           } else {
             console.log('Skipped recording', body.RecordingSid, 'for', number, '-', result.reason);
@@ -758,9 +950,8 @@ const server = http.createServer(async (req, res) => {
 
   if (!session) { res.writeHead(302, {Location:'/login'}); return res.end(); }
 
-  const users = loadUsers();
-  const user = users[session.email] || {};
-  const data = await loadJSON(DATA_FILE, {});
+  const user = (await getUserByEmail(session.email)) || {};
+  const data = await loadCustomers();
 
   const recordingMatch = path.match(/^\/recordings\/([^/]+)$/);
   if (recordingMatch && req.method === 'GET') {
@@ -801,7 +992,7 @@ const server = http.createServer(async (req, res) => {
     }).join('');
     const content = `<h1>Call history</h1><div class="card"><table><thead><tr><th>Time</th><th>Number</th><th>Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="4">No calls yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout('Calls', content, session.email));
+    return res.end(layout('Calls', content, session.email, user));
   }
 
   if (path === '/settings' && req.method === 'GET') {
@@ -813,7 +1004,7 @@ const server = http.createServer(async (req, res) => {
       <label>Transfer number</label><input name="transfer_number" value="${c.transfer_number||''}">
       <button>Save settings</button></form></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout('Settings', content, session.email));
+    return res.end(layout('Settings', content, session.email, user));
   }
 
   if (path === '/settings' && req.method === 'POST') {
@@ -822,10 +1013,15 @@ const server = http.createServer(async (req, res) => {
     raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
     const num = body.number;
     if (num) {
-      if (!data[num]) data[num] = { calls: [] };
-      data[num].summary_mobile = body.summary_mobile || '';
-      data[num].transfer_number = body.transfer_number || '';
-      await saveJSON(DATA_FILE, data);
+      if (user.role !== 'admin' && user.number !== num) {
+        res.writeHead(403); return res.end('Forbidden');
+      }
+      await updateCustomer(num, customer => {
+        customer.summary_mobile = body.summary_mobile || '';
+        customer.transfer_number = body.transfer_number || '';
+        if (!customer.calls) customer.calls = [];
+        return customer;
+      });
     }
     res.writeHead(302, {Location:'/settings'});
     return res.end();
@@ -839,17 +1035,19 @@ const server = http.createServer(async (req, res) => {
       <label>Greeting / Instructions for AI</label><textarea name="prompt" rows="8">${c.prompt||DEFAULT_PROMPT}</textarea>
       <button>Save profile</button></form></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout('Profile', content, session.email));
+    return res.end(layout('Profile', content, session.email, user));
   }
 
   if (path === '/profile' && req.method === 'POST') {
     const body = parseForm(await readRawBody(req));
     const num = user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0]);
     if (num) {
-      if (!data[num]) data[num] = { calls: [] };
-      data[num].business_name = body.business_name || '';
-      data[num].prompt = body.prompt || DEFAULT_PROMPT;
-      await saveJSON(DATA_FILE, data);
+      await updateCustomer(num, customer => {
+        customer.business_name = body.business_name || '';
+        customer.prompt = body.prompt || DEFAULT_PROMPT;
+        if (!customer.calls) customer.calls = [];
+        return customer;
+      });
     }
     res.writeHead(302, {Location:'/profile'});
     return res.end();
@@ -875,42 +1073,50 @@ const server = http.createServer(async (req, res) => {
         function check(){if(document.getElementById('new').value!==document.getElementById('confirm').value){alert('Passwords do not match');return false;}return true;}
       </script></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout('Change password', content, session.email));
+    return res.end(layout('Change password', content, session.email, user));
   }
 
   if (path === '/change-password' && req.method === 'POST') {
     let body = {};
     const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
     raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
-    const users = loadUsers();
-    const user = users[session.email];
-    if (user && user.password === hash(body.current)) {
-      user.password = hash(body.new);
-      saveUsers(users);
+    if (user.role === 'admin') {
+      res.writeHead(200, {'Content-Type':'text/html'});
+      return res.end(layout('Change password', `<div class="card"><p>Admin password is set with the ADMIN_PASSWORD environment variable and is not stored in the database.</p></div>`, session.email, user));
+    }
+    if (user.role === 'customer' && user.number && verifyPassword(body.current, user.password_hash)) {
+      await updateCustomer(user.number, customer => {
+        const login = customerLogin(customer) || { email: user.email, role: 'customer' };
+        customer.login = {
+          email: normalizeEmail(login.email || user.email),
+          password_hash: hashPassword(body.new),
+          role: 'customer'
+        };
+        if (!customer.calls) customer.calls = [];
+        return customer;
+      });
       res.writeHead(302, {Location:'/portal'});
       return res.end();
     }
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout('Change password', `<div class="card"><p style="color:#b91c1c;">Current password incorrect. <a href="/change-password">Try again</a></p></div>`, session.email));
+    return res.end(layout('Change password', `<div class="card"><p style="color:#b91c1c;">Current password incorrect. <a href="/change-password">Try again</a></p></div>`, session.email, user));
   }
 
   if (path === '/customers' && session) {
-    const users = loadUsers();
-    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
-    const data = await loadJSON(DATA_FILE, {});
+    if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    const data = await loadCustomers();
     const rows = Object.entries(data).map(([num, c]) => 
       `<tr><td><a href="/view?number=${encodeURIComponent(num)}">${escapeHtml(c.business_name || num)}</a></td><td>${escapeHtml(num)}</td><td>${(c.calls||[]).length}</td></tr>`
     ).join('');
     const content = `<h1>Customers</h1><div class="card"><table><thead><tr><th>Business</th><th>Number</th><th>Calls</th></tr></thead><tbody>${rows||'<tr><td colspan="3">No customers yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout('Customers', content, session.email));
+    return res.end(layout('Customers', content, session.email, user));
   }
 
   if (path === '/view' && session) {
-    const users = loadUsers();
-    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const num = url.searchParams.get('number');
-    const data = await loadJSON(DATA_FILE, {});
+    const data = await loadCustomers();
     const c = data[num] || {};
     const calls = (c.calls||[]).map(call => {
       const href = playHref(call);
@@ -935,42 +1141,49 @@ const server = http.createServer(async (req, res) => {
         </form>
       </div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout((c.business_name||num).replace(/\+/g, " "), content, session.email));
+    return res.end(layout((c.business_name||num).replace(/\+/g, " "), content, session.email, user));
   }
 
   if (path === '/view-settings' && req.method === 'POST' && session) {
-    const users = loadUsers();
-    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const body = parseForm(await readRawBody(req));
     const num = body.number;
     if (num) {
-      const data = await loadJSON(DATA_FILE, {});
-      if (!data[num]) data[num] = { calls: [] };
-      data[num].summary_mobile = body.summary_mobile || '';
-      data[num].transfer_number = body.transfer_number || '';
-      await await saveJSON(DATA_FILE, data);
+      await updateCustomer(num, customer => {
+        customer.summary_mobile = body.summary_mobile || '';
+        customer.transfer_number = body.transfer_number || '';
+        if (!customer.calls) customer.calls = [];
+        return customer;
+      });
     }
     res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
     return res.end();
   }
 
   if (path === '/view-profile' && req.method === 'POST' && session) {
-    const users = loadUsers();
-    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const body = parseForm(await readRawBody(req));
     const num = body.number;
     if (num) {
-      const data = await loadJSON(DATA_FILE, {});
-      if (!data[num]) data[num] = { calls: [] };
-      data[num].business_name = body.business_name || '';
-      data[num].prompt = body.prompt || '';
-      await await saveJSON(DATA_FILE, data);
+      await updateCustomer(num, customer => {
+        customer.business_name = body.business_name || '';
+        customer.prompt = body.prompt || '';
+        if (!customer.calls) customer.calls = [];
+        return customer;
+      });
     }
     res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
     return res.end();
   }
 
   res.writeHead(404); res.end();
+  } catch (err) {
+    console.error('Request failed', err.message || err);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end('server error');
+    }
+  }
 });
 
 
@@ -984,6 +1197,7 @@ const server = http.createServer(async (req, res) => {
 //   mp3 from Twilio after checking the logged-in user owns that number.
 
 if (require.main === module) {
+  logStartupWarnings();
   server.listen(PORT, () => console.log(`Professional portal on port ${PORT}`));
 }
 
