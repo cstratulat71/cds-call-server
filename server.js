@@ -32,12 +32,6 @@ function saveJSON(file, data) {
 function hash(pw) { return crypto.createHash('sha256').update(pw).digest('hex'); }
 function loadUsers() {
   const users = loadJSON(USERS_FILE, {});
-  users['cstratulat71@gmail.com'] = { password: hash('Wormald101!'), role: 'admin', name: 'Admin' };
-  saveJSON(USERS_FILE, users);
-  return users;
-}
-function loadUsers_disabled() {
-  const users = loadJSON(USERS_FILE, {});
   if (!users['cstratulat71@gmail.com']) {
     users['cstratulat71@gmail.com'] = { password: hash('Wormald101!'), role: 'admin', name: 'Admin' };
     saveJSON(USERS_FILE, users);
