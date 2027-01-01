@@ -18,8 +18,8 @@ const SHORT_SUMMARY_MAX_CHARS = 280;
 const XAI_SUMMARY_TIMEOUT_MS = 15000;
 const MISSED_CALL_SUMMARY = 'Missed/hung up - no message';
 
-const DATA_FILE = path.join('/tmp', 'customers.json');
-const USERS_FILE = path.join('/tmp', 'users.json');
+const DATA_FILE = path.join(process.cwd(), 'customers.json');
+const USERS_FILE = path.join(process.cwd(), 'users.json');
 const SESSIONS = new Map();
 const ACTIVE_CALLS = new Map();
 
