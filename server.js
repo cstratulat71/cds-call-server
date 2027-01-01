@@ -19,7 +19,7 @@ const XAI_SUMMARY_TIMEOUT_MS = 15000;
 const MISSED_CALL_SUMMARY = 'Missed/hung up - no message';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://vinspzmssigbpjjrwxgg.supabase.co';
-const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE || 'sb_secret__Gs6ZfWZsovDKJFD649SwA_sd21WcHA';
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE;
 const DATA_FILE = path.join(process.cwd(), 'customers.json'); // fallback
 const USERS_FILE = path.join(process.cwd(), 'users.json');
 const SESSIONS = new Map();
@@ -80,7 +80,7 @@ function hash(pw) { return crypto.createHash('sha256').update(pw).digest('hex');
 function loadUsers() {
   const users = loadJSON(USERS_FILE, {});
   if (!users['cstratulat71@gmail.com']) {
-    users['cstratulat71@gmail.com'] = { password: hash('Wormald101!'), role: 'admin', name: 'Admin' };
+    users['cstratulat71@gmail.com'] = { password: hash(process.env.ADMIN_PASSWORD || 'changeme'), role: 'admin', name: 'Admin' };
     saveJSON(USERS_FILE, users);
   }
   return users;
