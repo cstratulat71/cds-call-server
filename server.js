@@ -469,7 +469,7 @@ function streamTwilioRecording(recordingSid, clientRes, redirectsLeft = 3, media
 }
 
 function layout(title, content, email) {
-  const nav = email ? `<nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a><a href="/change-password">Password</a><a href="/logout">Log out</a></nav>` : '';
+  const users = loadUsers(); const isAdmin = email && users[email] && users[email].role === 'admin'; const nav = email ? `<nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a>${isAdmin?'<a href="/customers">Customers</a>':''}<a href="/change-password">Password</a><a href="/logout">Log out</a></nav>` : '';
   return `<!DOCTYPE html><html><head><title>${title} — CDS</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
@@ -836,6 +836,35 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Change password', `<div class="card"><p style="color:#b91c1c;">Current password incorrect. <a href="/change-password">Try again</a></p></div>`, session.email));
+  }
+
+  if (path === '/customers' && session) {
+    const users = loadUsers();
+    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    const data = loadJSON(DATA_FILE, {});
+    const rows = Object.entries(data).map(([num, c]) => 
+      `<tr><td><a href="/view?number=${encodeURIComponent(num)}">${escapeHtml(c.business_name || num)}</a></td><td>${escapeHtml(num)}</td><td>${(c.calls||[]).length}</td></tr>`
+    ).join('');
+    const content = `<h1>Customers</h1><div class="card"><table><thead><tr><th>Business</th><th>Number</th><th>Calls</th></tr></thead><tbody>${rows||'<tr><td colspan="3">No customers yet</td></tr>'}</tbody></table></div>`;
+    res.writeHead(200, {'Content-Type':'text/html'});
+    return res.end(layout('Customers', content, session.email));
+  }
+
+  if (path === '/view' && session) {
+    const users = loadUsers();
+    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    const num = url.searchParams.get('number');
+    const data = loadJSON(DATA_FILE, {});
+    const c = data[num] || {};
+    const calls = (c.calls||[]).map(call => {
+      const href = playHref(call);
+      return `<tr><td>${escapeHtml(call.time||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(call.summary||'')}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
+    }).join('');
+    const content = `<h1>${escapeHtml(c.business_name || num)}</h1><p><a href="/customers">← Back to customers</a></p>
+      <div class="card"><h2>Calls</h2><table><thead><tr><th>Time</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${calls||'<tr><td colspan="3">No calls</td></tr>'}</tbody></table></div>
+      <div class="card"><h2>Settings</h2><p>Summary mobile: ${escapeHtml(c.summary_mobile||'—')}</p><p>Transfer: ${escapeHtml(c.transfer_number||'—')}</p></div>`;
+    res.writeHead(200, {'Content-Type':'text/html'});
+    return res.end(layout(c.business_name||num, content, session.email));
   }
 
   res.writeHead(404); res.end();
