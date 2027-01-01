@@ -316,10 +316,16 @@ const server = http.createServer(async (req, res) => {
   
 
   if (path === '/change-password' && req.method === 'GET') {
-    const content = `<h1>Change password</h1><div class="card"><form method="POST" action="/change-password">
+    const content = `<h1>Change password</h1><div class="card"><form method="POST" action="/change-password" onsubmit="return check()">
       <label>Current password</label><input name="current" type="password" required>
-      <label>New password</label><input name="new" type="password" required>
-      <button>Update password</button></form></div>`;
+      <label>New password</label><input name="new" id="new" type="password" required>
+      <label>Re-type password</label><input name="confirm" id="confirm" type="password" required>
+      <label style="display:flex;align-items:center;gap:8px;margin:8px 0;"><input type="checkbox" onclick="toggle()"> Show passwords</label>
+      <button>Update password</button></form>
+      <script>
+        function toggle(){['new','confirm','current'].forEach(id=>{const el=document.getElementById(id)||document.querySelector('[name=current]'); if(el) el.type=el.type==='password'?'text':'password';});}
+        function check(){if(document.getElementById('new').value!==document.getElementById('confirm').value){alert('Passwords do not match');return false;}return true;}
+      </script></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Change password', content, session.email));
   }
