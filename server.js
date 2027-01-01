@@ -81,6 +81,220 @@ function parseBody(req) {
     req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } });
   });
 }
+function readRawBody(req) {
+  return new Promise(resolve => { let b = ''; req.on('data', c => b += c); req.on('end', () => resolve(b)); });
+}
+function parseForm(raw) {
+  const body = {};
+  for (const [k, v] of new URLSearchParams(raw || '')) body[k] = v;
+  return body;
+}
+
+// Recordings are linked by Twilio CallSid -> called number -> the matching portal call.
+// Dial/TwiML numbers POST /recording when the recording completes. Trunk numbers send no
+// callback, so after SUMMARY_READY we poll Twilio Calls/Recordings and attach the same way.
+const MATCH_WINDOW_MS = 15 * 60 * 1000;
+const LOOKUP_WINDOW_MS = 20 * 60 * 1000;
+const LOOKUP_DELAYS_MS = [60 * 1000, 3 * 60 * 1000, 10 * 60 * 1000];
+
+function extractE164(value) {
+  const match = String(value || '').match(/\+\d{8,15}/);
+  return match ? match[0] : '';
+}
+function twilioAuthHeader() {
+  return 'Basic ' + Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString('base64');
+}
+function twilioGetJson(apiPath) {
+  return new Promise((resolve, reject) => {
+    if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) return reject(new Error('Twilio credentials missing'));
+    const req = https.request({
+      hostname: 'api.twilio.com',
+      path: apiPath,
+      method: 'GET',
+      headers: { Authorization: twilioAuthHeader() }
+    }, res => {
+      let b = '';
+      res.on('data', c => b += c);
+      res.on('end', () => {
+        if (res.statusCode >= 400) return reject(new Error(`Twilio GET ${apiPath} -> ${res.statusCode} ${b}`));
+        try { resolve(JSON.parse(b || '{}')); } catch (err) { reject(err); }
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+function callEntryTimeMs(call) {
+  if (!call) return 0;
+  if (call.timeIso) {
+    const iso = Date.parse(call.timeIso);
+    if (!Number.isNaN(iso)) return iso;
+  }
+  const parsed = Date.parse(call.time || '');
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+function recordingAlreadyAttached(data, recordingSid) {
+  if (!recordingSid) return false;
+  for (const customer of Object.values(data || {})) {
+    for (const call of customer.calls || []) {
+      if (call.recordingSid === recordingSid) return true;
+    }
+  }
+  return false;
+}
+function findRecordingOwner(data, recordingSid) {
+  for (const [number, customer] of Object.entries(data || {})) {
+    if ((customer.calls || []).some(call => call.recordingSid === recordingSid)) return number;
+  }
+  return '';
+}
+function playHref(call) {
+  if (call && call.recordingSid) return `/recordings/${call.recordingSid}`;
+  if (call && typeof call.recording === 'string' && call.recording.startsWith('/recordings/')) return call.recording;
+  return '';
+}
+function attachRecordingToData(data, { number, recordingSid, callSid, callStartMs }) {
+  if (!number || !recordingSid) return { attached: false, reason: 'missing-fields' };
+  if (recordingAlreadyAttached(data, recordingSid)) return { attached: false, reason: 'duplicate' };
+  if (!data[number]) data[number] = { calls: [] };
+  if (!data[number].calls) data[number].calls = [];
+  const startMs = callStartMs || Date.now();
+  const calls = data[number].calls;
+  let matchIndex = -1;
+  for (let i = 0; i < calls.length; i++) {
+    const call = calls[i];
+    if (call.recordingSid || (call.recording && call.recording !== '')) continue;
+    const entryMs = callEntryTimeMs(call);
+    if (entryMs && Math.abs(entryMs - startMs) <= MATCH_WINDOW_MS) {
+      matchIndex = i;
+      break;
+    }
+  }
+  const recordingPath = `/recordings/${recordingSid}`;
+  if (matchIndex >= 0) {
+    calls[matchIndex].recording = recordingPath;
+    calls[matchIndex].recordingSid = recordingSid;
+    calls[matchIndex].callSid = callSid || calls[matchIndex].callSid || '';
+    if (!calls[matchIndex].timeIso) calls[matchIndex].timeIso = new Date(startMs).toISOString();
+    return { attached: true, created: false, index: matchIndex };
+  }
+  const start = new Date(startMs);
+  calls.unshift({
+    time: start.toLocaleString(),
+    timeIso: start.toISOString(),
+    summary: '(no summary)',
+    recording: recordingPath,
+    recordingSid,
+    callSid: callSid || ''
+  });
+  if (calls.length > 100) calls.length = 100;
+  return { attached: true, created: true, index: 0 };
+}
+function savePortalCall(number, summary) {
+  const data = loadJSON(DATA_FILE, {});
+  if (!data[number]) data[number] = { calls: [] };
+  if (!data[number].calls) data[number].calls = [];
+  const now = new Date();
+  const latest = data[number].calls[0];
+  const latestMs = callEntryTimeMs(latest);
+  if (latest && latest.summary === '(no summary)' && latestMs && Math.abs(now.getTime() - latestMs) <= MATCH_WINDOW_MS) {
+    latest.summary = summary;
+    latest.time = now.toLocaleString();
+    latest.timeIso = now.toISOString();
+    console.log('Filled summary onto existing recording entry for', number);
+  } else {
+    data[number].calls.unshift({ time: now.toLocaleString(), timeIso: now.toISOString(), summary, recording: '' });
+  }
+  if (data[number].calls.length > 100) data[number].calls.length = 100;
+  saveJSON(DATA_FILE, data);
+  console.log('Saved call entry for', number, 'at', now.toISOString());
+  scheduleRecordingLookup(number);
+}
+async function lookupAndAttachRecordings(number) {
+  if (!number) return;
+  if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) {
+    console.log('Recording lookup skipped; Twilio credentials missing for', number);
+    return;
+  }
+  console.log('Recording lookup starting for', number);
+  const list = await twilioGetJson(`/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Calls.json?PageSize=50`);
+  const cutoff = Date.now() - LOOKUP_WINDOW_MS;
+  const recent = (list.calls || []).filter(call => {
+    const to = call.to || '';
+    if (!to.includes(number) && extractE164(to) !== number) return false;
+    const startMs = Date.parse(call.start_time || call.date_created || '') || 0;
+    return startMs >= cutoff;
+  });
+  console.log('Recording lookup found', recent.length, 'recent Twilio calls for', number);
+  for (const call of recent) {
+    const recs = await twilioGetJson(`/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings.json?CallSid=${encodeURIComponent(call.sid)}`);
+    const startMs = Date.parse(call.start_time || call.date_created || '') || Date.now();
+    for (const rec of recs.recordings || []) {
+      if (rec.status && rec.status !== 'completed') {
+        console.log('Recording', rec.sid, 'not completed yet:', rec.status);
+        continue;
+      }
+      const data = loadJSON(DATA_FILE, {});
+      const result = attachRecordingToData(data, {
+        number,
+        recordingSid: rec.sid,
+        callSid: call.sid,
+        callStartMs: startMs
+      });
+      if (result.attached) {
+        saveJSON(DATA_FILE, data);
+        console.log('Attached recording', rec.sid, 'call', call.sid, 'to', number, result.created ? '(new entry)' : '(matched entry)');
+      } else {
+        console.log('Skipped recording', rec.sid, 'for', number, '-', result.reason);
+      }
+    }
+  }
+}
+function scheduleRecordingLookup(number) {
+  for (const delay of LOOKUP_DELAYS_MS) {
+    setTimeout(() => {
+      lookupAndAttachRecordings(number).catch(err => console.error('Recording lookup failed for', number, err.message || err));
+    }, delay);
+  }
+  console.log('Scheduled recording lookups for', number, 'at 60s, 3min, 10min');
+}
+function streamTwilioRecording(recordingSid, clientRes, redirectsLeft = 3, mediaUrl) {
+  const url = mediaUrl
+    ? new URL(mediaUrl)
+    : new URL(`https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings/${recordingSid}.mp3`);
+  const headers = url.hostname === 'api.twilio.com' ? { Authorization: twilioAuthHeader() } : {};
+  const client = url.protocol === 'http:' ? http : https;
+  const req = client.request({ hostname: url.hostname, path: url.pathname + url.search, method: 'GET', headers }, twilioRes => {
+    if ([301, 302, 303, 307, 308].includes(twilioRes.statusCode) && twilioRes.headers.location && redirectsLeft > 0) {
+      twilioRes.resume();
+      const next = new URL(twilioRes.headers.location, url).toString();
+      console.log('Recording media redirect for', recordingSid, '->', next.split('?')[0]);
+      return streamTwilioRecording(recordingSid, clientRes, redirectsLeft - 1, next);
+    }
+    if (twilioRes.statusCode !== 200) {
+      console.error('Twilio recording fetch failed', recordingSid, twilioRes.statusCode);
+      twilioRes.resume();
+      if (!clientRes.headersSent) {
+        clientRes.writeHead(twilioRes.statusCode === 404 ? 404 : 502, { 'Content-Type': 'text/plain' });
+        clientRes.end('recording unavailable');
+      }
+      return;
+    }
+    clientRes.writeHead(200, {
+      'Content-Type': twilioRes.headers['content-type'] || 'audio/mpeg',
+      'Cache-Control': 'private, max-age=60'
+    });
+    twilioRes.pipe(clientRes);
+  });
+  req.on('error', err => {
+    console.error('Recording stream error', recordingSid, err.message || err);
+    if (!clientRes.headersSent) {
+      clientRes.writeHead(502, { 'Content-Type': 'text/plain' });
+      clientRes.end('recording unavailable');
+    }
+  });
+  req.end();
+}
 
 function layout(title, content, email) {
   const nav = email ? `<nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a><a href="/change-password">Password</a><a href="/logout">Log out</a></nav>` : '';
@@ -198,12 +412,7 @@ const server = http.createServer(async (req, res) => {
           smsSent = true;
           const summary = transcript.replace(/SUMMARY_READY/g, '').replace(/TRANSFER_NOW/g, '').trim();
           sendSms(summaryMobile, `Call summary (${cleanNumber}):\n${summary}`);
-          const d = loadJSON(DATA_FILE, {});
-          if (!d[cleanNumber]) d[cleanNumber] = { calls: [] };
-          if (!d[cleanNumber].calls) d[cleanNumber].calls = [];
-          d[cleanNumber].calls.unshift({ time: new Date().toLocaleString(), summary, recording: '' });
-          if (d[cleanNumber].calls.length > 100) d[cleanNumber].calls.length = 100;
-          saveJSON(DATA_FILE, d);
+          savePortalCall(cleanNumber, summary);
         }
         if (!transferred && transcript.includes('TRANSFER_NOW')) {
           transferred = true;
@@ -216,19 +425,44 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (path === '/recording' && req.method === 'POST') {
-    let body = {};
-    const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
-    raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
-    const recordingUrl = body.RecordingUrl;
-    const called = (body.To || '').match(/\+\d+/);
-    const num = called ? called[0] : '';
-    if (recordingUrl && num) {
-      const data = loadJSON(DATA_FILE, {});
-      if (data[num] && data[num].calls && data[num].calls[0]) {
-        data[num].calls[0].recording = recordingUrl + '.mp3';
-        saveJSON(DATA_FILE, data);
-        console.log('Recording saved for', num);
+    try {
+      const body = parseForm(await readRawBody(req));
+      const status = body.RecordingStatus || '';
+      console.log('Recording callback', {
+        recordingSid: body.RecordingSid || '',
+        callSid: body.CallSid || '',
+        status: status || '(missing)',
+        source: body.RecordingSource || ''
+      });
+      if (status && status !== 'completed') {
+        console.log('Ignoring recording callback with status', status);
+      } else if (!body.RecordingSid || !body.CallSid) {
+        console.log('Recording callback missing RecordingSid or CallSid');
+      } else {
+        const call = await twilioGetJson(`/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Calls/${encodeURIComponent(body.CallSid)}.json`);
+        const number = extractE164(call.to);
+        const callStartMs = Date.parse(call.start_time || call.date_created || '') || Date.now();
+        console.log('Recording callback resolved CallSid', body.CallSid, 'to', call.to, '->', number, 'start', call.start_time || call.date_created);
+        if (!number) {
+          console.log('Could not extract E.164 number from Twilio call', body.CallSid, call.to);
+        } else {
+          const data = loadJSON(DATA_FILE, {});
+          const result = attachRecordingToData(data, {
+            number,
+            recordingSid: body.RecordingSid,
+            callSid: body.CallSid,
+            callStartMs
+          });
+          if (result.attached) {
+            saveJSON(DATA_FILE, data);
+            console.log('Attached recording', body.RecordingSid, 'to', number, result.created ? '(new entry)' : '(matched entry)');
+          } else {
+            console.log('Skipped recording', body.RecordingSid, 'for', number, '-', result.reason);
+          }
+        }
       }
+    } catch (err) {
+      console.error('Recording callback error', err.message || err);
     }
     res.writeHead(200); return res.end('ok');
   }
@@ -239,6 +473,29 @@ const server = http.createServer(async (req, res) => {
   const user = users[session.email] || {};
   const data = loadJSON(DATA_FILE, {});
 
+  const recordingMatch = path.match(/^\/recordings\/([^/]+)$/);
+  if (recordingMatch && req.method === 'GET') {
+    const recordingSid = recordingMatch[1];
+    if (!/^RE[0-9a-fA-F]{32}$/.test(recordingSid)) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('bad recording');
+    }
+    const ownerNumber = findRecordingOwner(data, recordingSid);
+    if (!ownerNumber) {
+      console.log('Recording playback miss', recordingSid, 'for', session.email);
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('not found');
+    }
+    if (user.role !== 'admin' && user.number !== ownerNumber) {
+      console.log('Recording playback denied', recordingSid, 'for', session.email);
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('forbidden');
+    }
+    console.log('Streaming recording', recordingSid, 'for', ownerNumber, 'to', session.email);
+    streamTwilioRecording(recordingSid, res);
+    return;
+  }
+
   if (path === '/portal' || path === '/') {
     let calls = [];
     if (user.role === 'admin') {
@@ -248,7 +505,10 @@ const server = http.createServer(async (req, res) => {
       calls = (c.calls||[]).map(call => ({...call, number: user.number, business: c.business_name||''}));
     }
     calls = calls.slice(0, 50);
-    const rows = calls.map(c => `<tr><td>${c.time||''}</td><td>${c.number||''}</td><td>${c.business||''}</td><td style="white-space:pre-wrap;">${c.summary||'—'}</td><td>${c.recording?`<a href="${c.recording}" target="_blank">Play</a>`:'—'}</td></tr>`).join('');
+    const rows = calls.map(c => {
+      const href = playHref(c);
+      return `<tr><td>${c.time||''}</td><td>${c.number||''}</td><td>${c.business||''}</td><td style="white-space:pre-wrap;">${c.summary||'—'}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
+    }).join('');
     const content = `<h1>Call history</h1><div class="card"><table><thead><tr><th>Time</th><th>Number</th><th>Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="4">No calls yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Calls', content, session.email));
@@ -349,10 +609,27 @@ const server = http.createServer(async (req, res) => {
 });
 
 
-// To enable Twilio recording:
-// 1. In Twilio Console → Phone Numbers → your number → Voice Configuration
-// 2. Set "Record" to "Record from answer" or use a TwiML bin that records.
-// 3. Set Status Callback URL to https://cds-call-server.onrender.com/recording
-// The recording URL will then be available to store with the call.
+// Recordings:
+// - TwiML Dial numbers POST /recording with CallSid + RecordingSid (no To field).
+//   The server looks up the Twilio call, extracts the E.164 number from `to`,
+//   and attaches the recording to the matching portal call (or creates one).
+// - Elastic SIP Trunk numbers send no callback. After SUMMARY_READY the server
+//   retries a Twilio Calls/Recordings lookup and attaches the same way.
+// - Portal Play links go to GET /recordings/:recordingSid, which streams the
+//   mp3 from Twilio after checking the logged-in user owns that number.
 
-server.listen(PORT, () => console.log(`Professional portal on port ${PORT}`));
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`Professional portal on port ${PORT}`));
+}
+
+module.exports = {
+  server,
+  extractE164,
+  attachRecordingToData,
+  recordingAlreadyAttached,
+  findRecordingOwner,
+  playHref,
+  callEntryTimeMs,
+  savePortalCall,
+  MATCH_WINDOW_MS
+};
