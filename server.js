@@ -83,6 +83,7 @@ function parseBody(req) {
 }
 
 function layout(title, content, email) {
+  const nav = email ? `<nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a><a href="/change-password">Password</a><a href="/logout">Log out</a></nav>` : '';
   return `<!DOCTYPE html><html><head><title>${title} — CDS</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
@@ -101,9 +102,7 @@ function layout(title, content, email) {
       .btn-secondary{background:#6b7280;}
       .status{display:inline-block;padding:4px 10px;border-radius:20px;font-size:0.8rem;background:#d1fae5;color:#065f46;}
     </style></head><body>
-    <header><strong>CDS Call Services</strong>
-      <nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a><a href="/change-password">Password</a><a href="/logout">Log out</a></nav>
-    </header>
+    <header><strong>CDS Call Services</strong>${nav}</header>
     <div class="container">${content}</div></body></html>`;
 }
 
