@@ -404,7 +404,7 @@ function attachRecordingToData(data, { number, recordingSid, callSid, callStartM
   if (calls.length > 100) calls.length = 100;
   return { attached: true, created: true, index: 0 };
 }
-function savePortalCall(number, summary, extra = {}) {
+async function savePortalCall(number, summary, extra = {}) {
   const data = await loadJSON(DATA_FILE, {});
   if (!data[number]) data[number] = { calls: [] };
   if (!data[number].calls) data[number].calls = [];
@@ -425,7 +425,7 @@ function savePortalCall(number, summary, extra = {}) {
     data[number].calls.unshift({ time, timeIso, summary, transcript, recording: '' });
   }
   if (data[number].calls.length > 100) data[number].calls.length = 100;
-  await saveJSON(DATA_FILE, data);
+  await await saveJSON(DATA_FILE, data);
   console.log('Saved call entry for', number, 'at', timeIso);
   scheduleRecordingLookup(number);
 }
