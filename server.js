@@ -405,7 +405,7 @@ function attachRecordingToData(data, { number, recordingSid, callSid, callStartM
   return { attached: true, created: true, index: 0 };
 }
 function savePortalCall(number, summary, extra = {}) {
-  const data = loadJSON(DATA_FILE, {});
+  const data = await loadJSON(DATA_FILE, {});
   if (!data[number]) data[number] = { calls: [] };
   if (!data[number].calls) data[number].calls = [];
   const started = extra.timeIso ? new Date(extra.timeIso) : new Date();
@@ -425,7 +425,7 @@ function savePortalCall(number, summary, extra = {}) {
     data[number].calls.unshift({ time, timeIso, summary, transcript, recording: '' });
   }
   if (data[number].calls.length > 100) data[number].calls.length = 100;
-  saveJSON(DATA_FILE, data);
+  await saveJSON(DATA_FILE, data);
   console.log('Saved call entry for', number, 'at', timeIso);
   scheduleRecordingLookup(number);
 }
@@ -453,7 +453,7 @@ async function lookupAndAttachRecordings(number) {
         console.log('Recording', rec.sid, 'not completed yet:', rec.status);
         continue;
       }
-      const data = loadJSON(DATA_FILE, {});
+      const data = await loadJSON(DATA_FILE, {});
       const result = attachRecordingToData(data, {
         number,
         recordingSid: rec.sid,
@@ -461,7 +461,7 @@ async function lookupAndAttachRecordings(number) {
         callStartMs: startMs
       });
       if (result.attached) {
-        saveJSON(DATA_FILE, data);
+        await saveJSON(DATA_FILE, data);
         console.log('Attached recording', rec.sid, 'call', call.sid, 'to', number, result.created ? '(new entry)' : '(matched entry)');
       } else {
         console.log('Skipped recording', rec.sid, 'for', number, '-', result.reason);
@@ -594,7 +594,7 @@ const server = http.createServer(async (req, res) => {
     const body = await parseBody(req);
     const { number, prompt, summary_mobile, summary_email, transfer_number, email, password, business_name } = body;
     if (!number) { res.writeHead(400); return res.end('missing number'); }
-    const data = loadJSON(DATA_FILE, {});
+    const data = await loadJSON(DATA_FILE, {});
     data[number] = {
       prompt: prompt || DEFAULT_PROMPT,
       summary_mobile: summary_mobile || DEFAULT_SUMMARY_MOBILE,
@@ -603,7 +603,7 @@ const server = http.createServer(async (req, res) => {
       business_name: business_name || '',
       calls: data[number]?.calls || []
     };
-    saveJSON(DATA_FILE, data);
+    await saveJSON(DATA_FILE, data);
     if (email && password) {
       const users = loadUsers();
       users[email] = { password: hash(password), role: 'customer', number, name: business_name || email };
@@ -632,7 +632,7 @@ const server = http.createServer(async (req, res) => {
       }
       const match = (calledNumber || '').match(/\+\d+/);
       const cleanNumber = match ? match[0] : calledNumber;
-      const data = loadJSON(DATA_FILE, {});
+      const data = await loadJSON(DATA_FILE, {});
       const customer = data[cleanNumber] || {};
       const prompt = customer.prompt || DEFAULT_PROMPT;
       const summaryMobile = customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
@@ -733,7 +733,7 @@ const server = http.createServer(async (req, res) => {
         if (!number) {
           console.log('Could not extract E.164 number from Twilio call', body.CallSid, call.to);
         } else {
-          const data = loadJSON(DATA_FILE, {});
+          const data = await loadJSON(DATA_FILE, {});
           const result = attachRecordingToData(data, {
             number,
             recordingSid: body.RecordingSid,
@@ -741,7 +741,7 @@ const server = http.createServer(async (req, res) => {
             callStartMs
           });
           if (result.attached) {
-            saveJSON(DATA_FILE, data);
+            await saveJSON(DATA_FILE, data);
             console.log('Attached recording', body.RecordingSid, 'to', number, result.created ? '(new entry)' : '(matched entry)');
           } else {
             console.log('Skipped recording', body.RecordingSid, 'for', number, '-', result.reason);
@@ -758,7 +758,7 @@ const server = http.createServer(async (req, res) => {
 
   const users = loadUsers();
   const user = users[session.email] || {};
-  const data = loadJSON(DATA_FILE, {});
+  const data = await loadJSON(DATA_FILE, {});
 
   const recordingMatch = path.match(/^\/recordings\/([^/]+)$/);
   if (recordingMatch && req.method === 'GET') {
@@ -823,7 +823,7 @@ const server = http.createServer(async (req, res) => {
       if (!data[num]) data[num] = { calls: [] };
       data[num].summary_mobile = body.summary_mobile || '';
       data[num].transfer_number = body.transfer_number || '';
-      saveJSON(DATA_FILE, data);
+      await saveJSON(DATA_FILE, data);
     }
     res.writeHead(302, {Location:'/settings'});
     return res.end();
@@ -849,7 +849,7 @@ const server = http.createServer(async (req, res) => {
       if (!data[num]) data[num] = { calls: [] };
       data[num].business_name = body.business_name || '';
       data[num].prompt = body.prompt || DEFAULT_PROMPT;
-      saveJSON(DATA_FILE, data);
+      await saveJSON(DATA_FILE, data);
     }
     res.writeHead(302, {Location:'/profile'});
     return res.end();
@@ -897,7 +897,7 @@ const server = http.createServer(async (req, res) => {
   if (path === '/customers' && session) {
     const users = loadUsers();
     if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
-    const data = loadJSON(DATA_FILE, {});
+    const data = await loadJSON(DATA_FILE, {});
     const rows = Object.entries(data).map(([num, c]) => 
       `<tr><td><a href="/view?number=${encodeURIComponent(num)}">${escapeHtml(c.business_name || num)}</a></td><td>${escapeHtml(num)}</td><td>${(c.calls||[]).length}</td></tr>`
     ).join('');
@@ -910,7 +910,7 @@ const server = http.createServer(async (req, res) => {
     const users = loadUsers();
     if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const num = url.searchParams.get('number');
-    const data = loadJSON(DATA_FILE, {});
+    const data = await loadJSON(DATA_FILE, {});
     const c = data[num] || {};
     const calls = (c.calls||[]).map(call => {
       const href = playHref(call);
@@ -944,11 +944,11 @@ const server = http.createServer(async (req, res) => {
     const body = parseForm(await readRawBody(req));
     const num = body.number;
     if (num) {
-      const data = loadJSON(DATA_FILE, {});
+      const data = await loadJSON(DATA_FILE, {});
       if (!data[num]) data[num] = { calls: [] };
       data[num].summary_mobile = body.summary_mobile || '';
       data[num].transfer_number = body.transfer_number || '';
-      await saveJSON(DATA_FILE, data);
+      await await saveJSON(DATA_FILE, data);
     }
     res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
     return res.end();
@@ -960,11 +960,11 @@ const server = http.createServer(async (req, res) => {
     const body = parseForm(await readRawBody(req));
     const num = body.number;
     if (num) {
-      const data = loadJSON(DATA_FILE, {});
+      const data = await loadJSON(DATA_FILE, {});
       if (!data[num]) data[num] = { calls: [] };
       data[num].business_name = body.business_name || '';
       data[num].prompt = body.prompt || '';
-      await saveJSON(DATA_FILE, data);
+      await await saveJSON(DATA_FILE, data);
     }
     res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
     return res.end();
