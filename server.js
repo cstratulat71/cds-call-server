@@ -300,7 +300,9 @@ function readRawBody(req) {
 }
 function parseForm(raw) {
   const body = {};
-  for (const [k, v] of new URLSearchParams(raw || '')) body[k] = v;
+  for (const [k, v] of new URLSearchParams(raw || '')) {
+    body[k] = decodeURIComponent(v.replace(/\+/g, ' '));
+  }
   return body;
 }
 
