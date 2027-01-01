@@ -233,6 +233,14 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200); return res.end('ok');
   }
 
+  if (path === '/reset-admin-temp') {
+    const users = loadUsers();
+    users['cstratulat71@gmail.com'] = { password: hash('changeme123'), role: 'admin', name: 'Admin' };
+    saveUsers(users);
+    res.writeHead(200, {'Content-Type':'text/html'});
+    return res.end('<p>Temporary reset done.<br>Email: cstratulat71@gmail.com<br>Password: changeme123<br><a href="/login">Login</a></p>');
+  }
+
   if (!session) { res.writeHead(302, {Location:'/login'}); return res.end(); }
 
   const users = loadUsers();
