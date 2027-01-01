@@ -114,13 +114,7 @@ const server = http.createServer(async (req, res) => {
   const token = (cookie.match(/session=([^;]+)/) || [])[1];
   const session = token ? getSession(token) : null;
 
-  if (path === '/reset-admin') {
-    const users = loadUsers();
-    users['cstratulat71@gmail.com'] = { password: hash('changeme123'), role: 'admin', name: 'Admin' };
-    saveUsers(users);
-    res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end('<p>Admin reset.<br>Email: cstratulat71@gmail.com<br>Password: changeme123<br><a href="/login">Login</a></p>');
-  }
+  // reset-admin removed for security
 
   if (path === '/login' && req.method === 'GET') {
     res.writeHead(200, {'Content-Type':'text/html'});
@@ -222,6 +216,24 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200); return res.end('ok');
   }
 
+  if (path === '/recording' && req.method === 'POST') {
+    let body = {};
+    const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
+    raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
+    const recordingUrl = body.RecordingUrl;
+    const called = (body.To || '').match(/\+\d+/);
+    const num = called ? called[0] : '';
+    if (recordingUrl && num) {
+      const data = loadJSON(DATA_FILE, {});
+      if (data[num] && data[num].calls && data[num].calls[0]) {
+        data[num].calls[0].recording = recordingUrl + '.mp3';
+        saveJSON(DATA_FILE, data);
+        console.log('Recording saved for', num);
+      }
+    }
+    res.writeHead(200); return res.end('ok');
+  }
+
   if (!session) { res.writeHead(302, {Location:'/login'}); return res.end(); }
 
   const users = loadUsers();
@@ -301,23 +313,7 @@ const server = http.createServer(async (req, res) => {
   // Webhook
   
 
-  if (path === '/recording' && req.method === 'POST') {
-    let body = {};
-    const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
-    raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
-    const recordingUrl = body.RecordingUrl;
-    const called = (body.To || '').match(/\+\d+/);
-    const num = called ? called[0] : '';
-    if (recordingUrl && num) {
-      const data = loadJSON(DATA_FILE, {});
-      if (data[num] && data[num].calls && data[num].calls[0]) {
-        data[num].calls[0].recording = recordingUrl + '.mp3';
-        saveJSON(DATA_FILE, data);
-        console.log('Recording saved for', num);
-      }
-    }
-    res.writeHead(200); return res.end('ok');
-  }
+  
 
   res.writeHead(404); res.end();
 });
