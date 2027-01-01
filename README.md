@@ -2,6 +2,14 @@
 
 Single-file Node server (`server.js`) for the CDS call portal.
 
+## Call summaries
+
+When a call reaches `SUMMARY_READY`, or when the caller hangs up after speaking, the server asks xAI for a short plain-text summary and texts it from the called customer number. The SMS is GSM-7 and capped at 306 characters, in the form `<Business name> call: <short summary>` (or `call (ended early)`). If the model call fails, a trimmed caller transcript is sent instead.
+
+The portal Summary column shows that short summary. The full transcript is stored on the call and shown under **Full transcript**. `SUMMARY_READY` and `TRANSFER_NOW` are stripped from stored text. If the call ends with no caller speech, the portal logs `Missed/hung up - no message` and no SMS is sent.
+
+Existing `XAI_API_KEY` is used for the summary request. Optional `XAI_SUMMARY_MODEL` defaults to `grok-4.7`. No new Render settings are required.
+
 ## Recordings
 
 Each portal call should show a **Play** link for that call's recording.

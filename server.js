@@ -12,10 +12,16 @@ const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_FROM_NUMBER = process.env.TWILIO_FROM_NUMBER || '+14642498042';
 const DEFAULT_SUMMARY_MOBILE = process.env.YOUR_MOBILE_NUMBER;
 const TRANSFER_NUMBER = process.env.TRANSFER_NUMBER || DEFAULT_SUMMARY_MOBILE;
+const XAI_SUMMARY_MODEL = process.env.XAI_SUMMARY_MODEL || 'grok-4.7';
+const SMS_MAX_CHARS = 306;
+const SHORT_SUMMARY_MAX_CHARS = 280;
+const XAI_SUMMARY_TIMEOUT_MS = 15000;
+const MISSED_CALL_SUMMARY = 'Missed/hung up - no message';
 
 const DATA_FILE = path.join('/tmp', 'customers.json');
 const USERS_FILE = path.join('/tmp', 'users.json');
 const SESSIONS = new Map();
+const ACTIVE_CALLS = new Map();
 
 function loadJSON(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
@@ -50,18 +56,179 @@ Collect name, callback number and reason. Confirm. Then say SUMMARY_READY.
 If urgent or asks for a person, say you'll transfer then TRANSFER_NOW.
 Be warm and concise. Never quote prices. Never claim to be human.`;
 
-function sendSms(to, body) {
+const GSM_BASIC = new Set(Array.from(
+  '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà'
+));
+const GSM_EXTENDED = new Set(Array.from('^{}\\[~]|€'));
+
+function stripCallTokens(text) {
+  return String(text || '').replace(/SUMMARY_READY/g, '').replace(/TRANSFER_NOW/g, '').replace(/\s+/g, ' ').trim();
+}
+function sanitizeGsm7(text) {
+  return String(text || '')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014\u2015]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ')
+    .split('')
+    .filter(ch => GSM_BASIC.has(ch) || GSM_EXTENDED.has(ch))
+    .join('')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+function clipSms(text, maxChars = SMS_MAX_CHARS) {
+  const clean = sanitizeGsm7(text);
+  let out = '';
+  let used = 0;
+  for (const ch of clean) {
+    const add = GSM_EXTENDED.has(ch) ? 2 : 1;
+    if (used + add > maxChars) break;
+    out += ch;
+    used += add;
+  }
+  return out;
+}
+function formatSmsBody(businessName, shortSummary, endedEarly) {
+  const name = sanitizeGsm7(businessName) || 'CDS';
+  const prefix = endedEarly ? `${name} call (ended early): ` : `${name} call: `;
+  return clipSms(`${prefix}${shortSummary || ''}`);
+}
+function fallbackSummary(transcript, callerTranscript) {
+  const source = stripCallTokens(callerTranscript || transcript);
+  return clipSms(source, SHORT_SUMMARY_MAX_CHARS) || 'Caller left a message.';
+}
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function sendSms(to, body, from) {
   if (!to || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) return;
+  const fromNumber = from || TWILIO_FROM_NUMBER;
   const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString('base64');
-  const postData = `To=${encodeURIComponent(to)}&From=${encodeURIComponent(TWILIO_FROM_NUMBER)}&Body=${encodeURIComponent(body)}`;
+  const postData = `To=${encodeURIComponent(to)}&From=${encodeURIComponent(fromNumber)}&Body=${encodeURIComponent(body)}`;
   const req = https.request({
     hostname: 'api.twilio.com',
     path: `/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`,
     method: 'POST',
     headers: { 'Authorization': `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(postData) }
-  }, res => console.log('SMS status:', res.statusCode));
+  }, res => {
+    let responseBody = '';
+    res.on('data', c => { responseBody += c; });
+    res.on('end', () => {
+      console.log('SMS status:', res.statusCode, 'from', fromNumber, 'to', to);
+      if (res.statusCode >= 400) console.error('SMS error body:', responseBody);
+    });
+  });
   req.on('error', e => console.error(e));
   req.write(postData); req.end();
+}
+
+function generateShortSummary(transcript, { businessName, calledNumber, endedEarly } = {}) {
+  return new Promise(resolve => {
+    if (!XAI_API_KEY) {
+      console.log('Short summary skipped; XAI_API_KEY missing');
+      return resolve('');
+    }
+    const payload = JSON.stringify({
+      model: XAI_SUMMARY_MODEL,
+      temperature: 0.2,
+      max_completion_tokens: 120,
+      reasoning_effort: 'low',
+      messages: [
+        {
+          role: 'system',
+          content: 'Write a plain-text phone call summary under 280 characters. Include caller name, callback number, business, reason, and any urgency if present. No greetings, no markdown, no labels, no quotes.'
+        },
+        {
+          role: 'user',
+          content: `Business: ${businessName || 'unknown'}\nCalled number: ${calledNumber || 'unknown'}\nEnded early: ${endedEarly ? 'yes' : 'no'}\nTranscript:\n${stripCallTokens(transcript)}`
+        }
+      ]
+    });
+    const req = https.request({
+      hostname: 'api.x.ai',
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${XAI_API_KEY}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, res => {
+      let b = '';
+      res.on('data', c => { b += c; });
+      res.on('end', () => {
+        if (res.statusCode >= 400) {
+          console.error('xAI summary error', res.statusCode, b);
+          return resolve('');
+        }
+        try {
+          const json = JSON.parse(b || '{}');
+          const content = json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
+          const text = Array.isArray(content)
+            ? content.map(part => (typeof part === 'string' ? part : part && part.text) || '').join(' ')
+            : String(content || '');
+          resolve(clipSms(stripCallTokens(text).replace(/[*_`#]+/g, ''), SHORT_SUMMARY_MAX_CHARS));
+        } catch (err) {
+          console.error('xAI summary parse error', err.message || err);
+          resolve('');
+        }
+      });
+    });
+    req.setTimeout(XAI_SUMMARY_TIMEOUT_MS, () => {
+      console.error('xAI summary timed out');
+      req.destroy();
+      resolve('');
+    });
+    req.on('error', err => {
+      console.error('xAI summary request failed', err.message || err);
+      resolve('');
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+
+function collectCallTranscript(call, msg) {
+  if (!call || !msg) return;
+  const type = String(msg.type || '');
+  if (msg.transcript) call.transcript += msg.transcript + ' ';
+  if (type.includes('input_audio_transcription') && msg.transcript) {
+    const itemId = msg.item_id || `caller-${call.callerTurns.length}`;
+    call.callerByItem[itemId] = msg.transcript;
+    call.callerTurns = Object.values(call.callerByItem);
+    call.callerTranscript = call.callerTurns.join(' ').trim();
+    call.sawCallerEvents = true;
+  }
+  if ((type === 'response.output_audio_transcript.done' || type === 'response.audio_transcript.done') && msg.transcript) {
+    call.receptionistTranscript += msg.transcript + ' ';
+  }
+  const item = msg.item || {};
+  if ((type === 'conversation.item.created' || type === 'conversation.item.added') && (item.role === 'user' || msg.role === 'user')) {
+    call.sawCallerEvents = true;
+    const parts = item.content || [];
+    const text = parts.map(part => part.transcript || part.text || '').join(' ').trim();
+    if (text) {
+      const itemId = item.id || msg.item_id || `caller-${call.callerTurns.length}`;
+      call.callerByItem[itemId] = text;
+      call.callerTurns = Object.values(call.callerByItem);
+      call.callerTranscript = call.callerTurns.join(' ').trim();
+    }
+  }
+}
+function callerSpeechText(call) {
+  const direct = stripCallTokens(call.callerTranscript);
+  if (direct) return direct;
+  if (call.sawCallerEvents) return '';
+  let leftover = stripCallTokens(call.transcript);
+  const receptionist = stripCallTokens(call.receptionistTranscript);
+  if (receptionist) leftover = leftover.split(receptionist).join(' ').replace(/\s+/g, ' ').trim();
+  return leftover;
 }
 function transferCall(callId, transferTo) {
   const data = JSON.stringify({ target_uri: `tel:${transferTo || TRANSFER_NUMBER}` });
@@ -190,24 +357,29 @@ function attachRecordingToData(data, { number, recordingSid, callSid, callStartM
   if (calls.length > 100) calls.length = 100;
   return { attached: true, created: true, index: 0 };
 }
-function savePortalCall(number, summary) {
+function savePortalCall(number, summary, extra = {}) {
   const data = loadJSON(DATA_FILE, {});
   if (!data[number]) data[number] = { calls: [] };
   if (!data[number].calls) data[number].calls = [];
-  const now = new Date();
+  const started = extra.timeIso ? new Date(extra.timeIso) : new Date();
+  const timeIso = Number.isNaN(started.getTime()) ? new Date().toISOString() : started.toISOString();
+  const time = extra.time || new Date(timeIso).toLocaleString();
+  const transcript = extra.transcript != null ? stripCallTokens(extra.transcript) : '';
   const latest = data[number].calls[0];
   const latestMs = callEntryTimeMs(latest);
-  if (latest && latest.summary === '(no summary)' && latestMs && Math.abs(now.getTime() - latestMs) <= MATCH_WINDOW_MS) {
+  const startMs = Date.parse(timeIso) || Date.now();
+  if (latest && latest.summary === '(no summary)' && latestMs && Math.abs(startMs - latestMs) <= MATCH_WINDOW_MS) {
     latest.summary = summary;
-    latest.time = now.toLocaleString();
-    latest.timeIso = now.toISOString();
+    latest.transcript = transcript;
+    latest.time = time;
+    latest.timeIso = timeIso;
     console.log('Filled summary onto existing recording entry for', number);
   } else {
-    data[number].calls.unshift({ time: now.toLocaleString(), timeIso: now.toISOString(), summary, recording: '' });
+    data[number].calls.unshift({ time, timeIso, summary, transcript, recording: '' });
   }
   if (data[number].calls.length > 100) data[number].calls.length = 100;
   saveJSON(DATA_FILE, data);
-  console.log('Saved call entry for', number, 'at', now.toISOString());
+  console.log('Saved call entry for', number, 'at', timeIso);
   scheduleRecordingLookup(number);
 }
 async function lookupAndAttachRecordings(number) {
@@ -315,6 +487,8 @@ function layout(title, content, email) {
       button,.btn{background:#0A1628;color:white;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;font-weight:600;}
       .btn-secondary{background:#6b7280;}
       .status{display:inline-block;padding:4px 10px;border-radius:20px;font-size:0.8rem;background:#d1fae5;color:#065f46;}
+      details{margin-top:8px;}
+      details summary{cursor:pointer;color:#0A1628;font-weight:600;}
     </style></head><body>
     <header><strong>CDS Call Services</strong>${nav}</header>
     <div class="container">${content}</div></body></html>`;
@@ -385,8 +559,17 @@ const server = http.createServer(async (req, res) => {
 
   if (path === '/webhook' && req.method === 'POST') {
     const event = await parseBody(req);
+    const endedCallId = event.data && event.data.call_id;
+    if (endedCallId && ACTIVE_CALLS.has(endedCallId) && /end|hangup|complete|disconnect/i.test(event.type || '')) {
+      const active = ACTIVE_CALLS.get(endedCallId);
+      active.completeCall({ endedEarly: true }).catch(err => console.error('Call-end webhook handling failed', err.message || err));
+    }
     if (event.type === 'realtime.call.incoming') {
       const callId = event.data.call_id;
+      if (ACTIVE_CALLS.has(callId)) {
+        console.log('Ignoring duplicate incoming webhook for', callId);
+        res.writeHead(200); return res.end('ok');
+      }
       let calledNumber = event.data.to || event.data.phone_number || '';
       if (!calledNumber && event.data.sip_headers) {
         const to = event.data.sip_headers.find(h => (h.name||'').toLowerCase() === 'to');
@@ -399,25 +582,74 @@ const server = http.createServer(async (req, res) => {
       const prompt = customer.prompt || DEFAULT_PROMPT;
       const summaryMobile = customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
       const transferTo = customer.transfer_number || TRANSFER_NUMBER;
-      let transcript = '', smsSent = false, transferred = false;
+      const businessName = customer.business_name || '';
+      const callStartedAt = new Date();
+      const callState = {
+        callId,
+        transcript: '',
+        callerTranscript: '',
+        receptionistTranscript: '',
+        callerTurns: [],
+        callerByItem: {},
+        sawCallerEvents: false,
+        handled: false,
+        transferred: false
+      };
+      async function completeCall({ endedEarly }) {
+        if (callState.handled) return;
+        callState.handled = true;
+        const fullTranscript = stripCallTokens(callState.transcript);
+        const callerText = callerSpeechText(callState);
+        const timeIso = callStartedAt.toISOString();
+        try {
+          if (endedEarly && !callerText) {
+            console.log('Call ended with no caller speech', callId, cleanNumber);
+            savePortalCall(cleanNumber, MISSED_CALL_SUMMARY, { transcript: fullTranscript, timeIso });
+            return;
+          }
+          let shortSummary = '';
+          try {
+            shortSummary = await generateShortSummary(fullTranscript, { businessName, calledNumber: cleanNumber, endedEarly });
+          } catch (err) {
+            console.error('Short summary failed', err.message || err);
+          }
+          if (!shortSummary) shortSummary = fallbackSummary(fullTranscript, callerText);
+          const portalSummary = endedEarly ? `Ended early: ${shortSummary}` : shortSummary;
+          const smsBody = formatSmsBody(businessName, shortSummary, endedEarly);
+          console.log('Sending short summary SMS', { callId, number: cleanNumber, endedEarly: !!endedEarly, chars: smsBody.length });
+          sendSms(summaryMobile, smsBody, cleanNumber);
+          savePortalCall(cleanNumber, portalSummary, { transcript: fullTranscript, timeIso });
+        } finally {
+          ACTIVE_CALLS.delete(callId);
+        }
+      }
+      ACTIVE_CALLS.set(callId, { completeCall, callState });
       const ws = new WebSocket(`wss://api.grok.com/v1/realtime?call_id=${callId}`, { headers: { Authorization: `Bearer ${XAI_API_KEY}` } });
       ws.on('open', () => {
-        ws.send(JSON.stringify({ type: 'session.update', session: { voice: 'eve', instructions: prompt, turn_detection: { type: 'server_vad' } } }));
+        ws.send(JSON.stringify({
+          type: 'session.update',
+          session: {
+            voice: 'eve',
+            instructions: prompt,
+            turn_detection: { type: 'server_vad' },
+            audio: { input: { transcription: { model: 'grok-transcribe' } } }
+          }
+        }));
         ws.send(JSON.stringify({ type: 'response.create' }));
       });
       ws.on('message', dataMsg => {
         const msg = JSON.parse(dataMsg);
-        if (msg.transcript) transcript += msg.transcript + ' ';
-        if (!smsSent && transcript.includes('SUMMARY_READY')) {
-          smsSent = true;
-          const summary = transcript.replace(/SUMMARY_READY/g, '').replace(/TRANSFER_NOW/g, '').trim();
-          sendSms(summaryMobile, `Call summary (${cleanNumber}):\n${summary}`);
-          savePortalCall(cleanNumber, summary);
+        collectCallTranscript(callState, msg);
+        if (!callState.handled && callState.transcript.includes('SUMMARY_READY')) {
+          completeCall({ endedEarly: false }).catch(err => console.error('Summary handling failed', err.message || err));
         }
-        if (!transferred && transcript.includes('TRANSFER_NOW')) {
-          transferred = true;
+        if (!callState.transferred && callState.transcript.includes('TRANSFER_NOW')) {
+          callState.transferred = true;
           transferCall(callId, transferTo);
         }
+      });
+      ws.on('close', () => {
+        completeCall({ endedEarly: true }).catch(err => console.error('Call-end handling failed', err.message || err));
       });
       ws.on('error', err => console.error(err));
     }
@@ -507,7 +739,8 @@ const server = http.createServer(async (req, res) => {
     calls = calls.slice(0, 50);
     const rows = calls.map(c => {
       const href = playHref(c);
-      return `<tr><td>${c.time||''}</td><td>${c.number||''}</td><td>${c.business||''}</td><td style="white-space:pre-wrap;">${c.summary||'—'}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
+      const transcript = c.transcript ? `<details><summary>Full transcript</summary><div style="white-space:pre-wrap;margin-top:8px;">${escapeHtml(c.transcript)}</div></details>` : '';
+      return `<tr><td>${escapeHtml(c.time||'')}</td><td>${escapeHtml(c.number||'')}</td><td>${escapeHtml(c.business||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(c.summary||'—')}${transcript}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
     }).join('');
     const content = `<h1>Call history</h1><div class="card"><table><thead><tr><th>Time</th><th>Number</th><th>Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="4">No calls yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
@@ -631,5 +864,17 @@ module.exports = {
   playHref,
   callEntryTimeMs,
   savePortalCall,
-  MATCH_WINDOW_MS
+  MATCH_WINDOW_MS,
+  sendSms,
+  stripCallTokens,
+  sanitizeGsm7,
+  clipSms,
+  formatSmsBody,
+  fallbackSummary,
+  collectCallTranscript,
+  callerSpeechText,
+  generateShortSummary,
+  SMS_MAX_CHARS,
+  SHORT_SUMMARY_MAX_CHARS,
+  MISSED_CALL_SUMMARY
 };
