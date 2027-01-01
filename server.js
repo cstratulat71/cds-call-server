@@ -748,7 +748,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (path === '/settings' && req.method === 'GET') {
-    const num = user.number || Object.keys(data)[0] || '';
+    const num = user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || '');
     const c = data[num] || {};
     const content = `<h1>Settings</h1><div class="card"><form method="POST" action="/settings">
       <label>Phone number</label><input name="number" value="${num}" ${user.role!=='admin'?'readonly':''}>
@@ -774,7 +774,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (path === '/profile' && req.method === 'GET') {
-    const num = user.number || Object.keys(data)[0] || '';
+    const num = user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || '');
     const c = data[num] || {};
     const content = `<h1>Business profile</h1><div class="card"><form method="POST" action="/profile">
       <label>Business name</label><input name="business_name" value="${c.business_name||''}">
