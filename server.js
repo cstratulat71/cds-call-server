@@ -916,7 +916,7 @@ const server = http.createServer(async (req, res) => {
       const href = playHref(call);
       return `<tr><td>${escapeHtml(call.time||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(call.summary||'')}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
     }).join('');
-    const content = `<h1>${escapeHtml(c.business_name || num)}</h1><p><a href="/customers">← Back to customers</a></p>
+    const content = `<h1>${escapeHtml(c.business_name || num)}</h1><p><a href="/customers">&larr; Back to customers</a></p>
       <div class="card"><h2>Calls</h2><table><thead><tr><th>Time</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${calls||'<tr><td colspan="3">No calls</td></tr>'}</tbody></table></div>
       <div class="card"><h2>Settings</h2>
         <form method="POST" action="/view-settings">
