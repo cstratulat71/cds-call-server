@@ -10,7 +10,7 @@ const XAI_API_KEY = process.env.XAI_API_KEY;
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_FROM_NUMBER = process.env.TWILIO_FROM_NUMBER || '+14642498042';
-const DEFAULT_SUMMARY_MOBILE = process.env.YOUR_MOBILE_NUMBER;
+const DEFAULT_SUMMARY_MOBILE = process.env.YOUR_MOBILE_NUMBER || process.env.CDS_SUMMARY_MOBILE;
 const TRANSFER_NUMBER = process.env.TRANSFER_NUMBER || DEFAULT_SUMMARY_MOBILE;
 const XAI_SUMMARY_MODEL = process.env.XAI_SUMMARY_MODEL || 'grok-4.7';
 const SMS_MAX_CHARS = 306;
@@ -18,16 +18,63 @@ const SHORT_SUMMARY_MAX_CHARS = 280;
 const XAI_SUMMARY_TIMEOUT_MS = 15000;
 const MISSED_CALL_SUMMARY = 'Missed/hung up - no message';
 
-const DATA_FILE = path.join(process.cwd(), 'customers.json');
+const SUPABASE_URL = process.env.SUPABASE_URL || 'https://vinspzmssigbpjjrwxgg.supabase.co';
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE || 'sb_secret__Gs6ZfWZsovDKJFD649SwA_sd21WcHA';
+const DATA_FILE = path.join(process.cwd(), 'customers.json'); // fallback
 const USERS_FILE = path.join(process.cwd(), 'users.json');
 const SESSIONS = new Map();
 const ACTIVE_CALLS = new Map();
 
-function loadJSON(file, fallback) {
+
+async function sbGet(number) {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?number=eq.${encodeURIComponent(number)}`, {
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
+    });
+    const rows = await res.json();
+    return rows[0]?.data || null;
+  } catch { return null; }
+}
+async function sbSet(number, data) {
+  try {
+    await fetch(`${SUPABASE_URL}/rest/v1/customers`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates'
+      },
+      body: JSON.stringify({ number, data })
+    });
+  } catch (e) { console.error('Supabase write failed', e); }
+}
+async function sbAll() {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/customers?select=number,data`, {
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
+    });
+    const rows = await res.json();
+    const out = {};
+    for (const r of rows) out[r.number] = r.data || {};
+    return out;
+  } catch { return {}; }
+}
+
+async function loadJSON(file, fallback) {
+  if (file.includes('customers')) {
+    const all = await sbAll();
+    if (Object.keys(all).length) return all;
+  }
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
-function saveJSON(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+async function saveJSON(file, data) {
+  if (file.includes('customers')) {
+    for (const [num, obj] of Object.entries(data)) {
+      await sbSet(num, obj);
+    }
+  }
+  try { fs.writeFileSync(file, JSON.stringify(data, null, 2)); } catch {}
 }
 function hash(pw) { return crypto.createHash('sha256').update(pw).digest('hex'); }
 function loadUsers() {
@@ -478,6 +525,14 @@ function layout(title, content, email) {
       nav a{color:#cbd5e1;text-decoration:none;margin-left:20px;font-size:0.95rem;}
       nav a:hover{color:white;}
       .container{max-width:1100px;margin:28px auto;padding:0 20px;}
+      @media (max-width: 700px) {
+        header{flex-direction:column;align-items:flex-start;padding:12px 16px;}
+        nav{margin-top:10px;display:flex;flex-wrap:wrap;gap:12px;}
+        nav a{margin-left:0;}
+        .container{padding:0 12px;margin:16px auto;}
+        table{font-size:0.9rem;}
+        th,td{padding:8px 6px;}
+      }
       .card{background:white;border-radius:12px;padding:24px;margin-bottom:20px;border:1px solid #e5e7eb;}
       h1,h2{color:#0A1628;margin-top:0;}
       table{width:100%;border-collapse:collapse;}
@@ -863,9 +918,56 @@ const server = http.createServer(async (req, res) => {
     }).join('');
     const content = `<h1>${escapeHtml(c.business_name || num)}</h1><p><a href="/customers">← Back to customers</a></p>
       <div class="card"><h2>Calls</h2><table><thead><tr><th>Time</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${calls||'<tr><td colspan="3">No calls</td></tr>'}</tbody></table></div>
-      <div class="card"><h2>Settings</h2><p>Summary mobile: ${escapeHtml(c.summary_mobile||'—')}</p><p>Transfer: ${escapeHtml(c.transfer_number||'—')}</p></div>`;
+      <div class="card"><h2>Settings</h2>
+        <form method="POST" action="/view-settings">
+          <input type="hidden" name="number" value="${escapeHtml(num)}">
+          <label>Summary mobile</label><input name="summary_mobile" value="${escapeHtml(c.summary_mobile||'')}">
+          <label>Transfer number</label><input name="transfer_number" value="${escapeHtml(c.transfer_number||'')}">
+          <button>Save settings</button>
+        </form>
+      </div>
+      <div class="card"><h2>Profile</h2>
+        <form method="POST" action="/view-profile">
+          <input type="hidden" name="number" value="${escapeHtml(num)}">
+          <label>Business name</label><input name="business_name" value="${escapeHtml(c.business_name||'')}">
+          <label>AI Prompt / Greeting</label><textarea name="prompt" rows="6">${escapeHtml(c.prompt||'')}</textarea>
+          <button>Save profile</button>
+        </form>
+      </div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end(layout(c.business_name||num, content, session.email));
+    return res.end(layout((c.business_name||num).replace(/\+/g, " "), content, session.email));
+  }
+
+  if (path === '/view-settings' && req.method === 'POST' && session) {
+    const users = loadUsers();
+    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    const body = parseForm(await readRawBody(req));
+    const num = body.number;
+    if (num) {
+      const data = loadJSON(DATA_FILE, {});
+      if (!data[num]) data[num] = { calls: [] };
+      data[num].summary_mobile = body.summary_mobile || '';
+      data[num].transfer_number = body.transfer_number || '';
+      await saveJSON(DATA_FILE, data);
+    }
+    res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
+    return res.end();
+  }
+
+  if (path === '/view-profile' && req.method === 'POST' && session) {
+    const users = loadUsers();
+    if (users[session.email]?.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    const body = parseForm(await readRawBody(req));
+    const num = body.number;
+    if (num) {
+      const data = loadJSON(DATA_FILE, {});
+      if (!data[num]) data[num] = { calls: [] };
+      data[num].business_name = body.business_name || '';
+      data[num].prompt = body.prompt || '';
+      await saveJSON(DATA_FILE, data);
+    }
+    res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
+    return res.end();
   }
 
   res.writeHead(404); res.end();
