@@ -764,9 +764,10 @@ const server = http.createServer(async (req, res) => {
     const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
     raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
     const num = body.number;
-    if (num && data[num]) {
-      data[num].summary_mobile = body.summary_mobile || data[num].summary_mobile;
-      data[num].transfer_number = body.transfer_number || data[num].transfer_number;
+    if (num) {
+      if (!data[num]) data[num] = { calls: [] };
+      data[num].summary_mobile = body.summary_mobile || '';
+      data[num].transfer_number = body.transfer_number || '';
       saveJSON(DATA_FILE, data);
     }
     res.writeHead(302, {Location:'/settings'});
