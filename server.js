@@ -154,6 +154,74 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
+  if (path === '/set-prompt' && req.method === 'POST') {
+    const body = await parseBody(req);
+    const { number, prompt, summary_mobile, summary_email, transfer_number, email, password, business_name } = body;
+    if (!number) { res.writeHead(400); return res.end('missing number'); }
+    const data = loadJSON(DATA_FILE, {});
+    data[number] = {
+      prompt: prompt || DEFAULT_PROMPT,
+      summary_mobile: summary_mobile || DEFAULT_SUMMARY_MOBILE,
+      summary_email: summary_email || '',
+      transfer_number: transfer_number || TRANSFER_NUMBER,
+      business_name: business_name || '',
+      calls: data[number]?.calls || []
+    };
+    saveJSON(DATA_FILE, data);
+    if (email && password) {
+      const users = loadUsers();
+      users[email] = { password: hash(password), role: 'customer', number, name: business_name || email };
+      saveUsers(users);
+    }
+    res.writeHead(200); return res.end('ok');
+  }
+
+  if (path === '/webhook' && req.method === 'POST') {
+    const event = await parseBody(req);
+    if (event.type === 'realtime.call.incoming') {
+      const callId = event.data.call_id;
+      let calledNumber = event.data.to || event.data.phone_number || '';
+      if (!calledNumber && event.data.sip_headers) {
+        const to = event.data.sip_headers.find(h => (h.name||'').toLowerCase() === 'to');
+        if (to) calledNumber = to.value || '';
+      }
+      const match = (calledNumber || '').match(/\+\d+/);
+      const cleanNumber = match ? match[0] : calledNumber;
+      const data = loadJSON(DATA_FILE, {});
+      const customer = data[cleanNumber] || {};
+      const prompt = customer.prompt || DEFAULT_PROMPT;
+      const summaryMobile = customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
+      const transferTo = customer.transfer_number || TRANSFER_NUMBER;
+      let transcript = '', smsSent = false, transferred = false;
+      const ws = new WebSocket(`wss://api.grok.com/v1/realtime?call_id=${callId}`, { headers: { Authorization: `Bearer ${XAI_API_KEY}` } });
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'session.update', session: { voice: 'eve', instructions: prompt, turn_detection: { type: 'server_vad' } } }));
+        ws.send(JSON.stringify({ type: 'response.create' }));
+      });
+      ws.on('message', dataMsg => {
+        const msg = JSON.parse(dataMsg);
+        if (msg.transcript) transcript += msg.transcript + ' ';
+        if (!smsSent && transcript.includes('SUMMARY_READY')) {
+          smsSent = true;
+          const summary = transcript.replace(/SUMMARY_READY/g, '').replace(/TRANSFER_NOW/g, '').trim();
+          sendSms(summaryMobile, `Call summary (${cleanNumber}):\n${summary}`);
+          const d = loadJSON(DATA_FILE, {});
+          if (!d[cleanNumber]) d[cleanNumber] = { calls: [] };
+          if (!d[cleanNumber].calls) d[cleanNumber].calls = [];
+          d[cleanNumber].calls.unshift({ time: new Date().toLocaleString(), summary, recording: '' });
+          if (d[cleanNumber].calls.length > 100) d[cleanNumber].calls.length = 100;
+          saveJSON(DATA_FILE, d);
+        }
+        if (!transferred && transcript.includes('TRANSFER_NOW')) {
+          transferred = true;
+          transferCall(callId, transferTo);
+        }
+      });
+      ws.on('error', err => console.error(err));
+    }
+    res.writeHead(200); return res.end('ok');
+  }
+
   if (!session) { res.writeHead(302, {Location:'/login'}); return res.end(); }
 
   const users = loadUsers();
@@ -228,74 +296,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Set prompt from bot
-  if (path === '/set-prompt' && req.method === 'POST') {
-    const body = await parseBody(req);
-    const { number, prompt, summary_mobile, summary_email, transfer_number, email, password, business_name } = body;
-    if (!number) { res.writeHead(400); return res.end('missing number'); }
-    const data = loadJSON(DATA_FILE, {});
-    data[number] = {
-      prompt: prompt || DEFAULT_PROMPT,
-      summary_mobile: summary_mobile || DEFAULT_SUMMARY_MOBILE,
-      summary_email: summary_email || '',
-      transfer_number: transfer_number || TRANSFER_NUMBER,
-      business_name: business_name || '',
-      calls: data[number]?.calls || []
-    };
-    saveJSON(DATA_FILE, data);
-    if (email && password) {
-      const users = loadUsers();
-      users[email] = { password: hash(password), role: 'customer', number, name: business_name || email };
-      saveUsers(users);
-    }
-    res.writeHead(200); return res.end('ok');
-  }
+  
 
   // Webhook
-  if (path === '/webhook' && req.method === 'POST') {
-    const event = await parseBody(req);
-    if (event.type === 'realtime.call.incoming') {
-      const callId = event.data.call_id;
-      let calledNumber = event.data.to || event.data.phone_number || '';
-      if (!calledNumber && event.data.sip_headers) {
-        const to = event.data.sip_headers.find(h => (h.name||'').toLowerCase() === 'to');
-        if (to) calledNumber = to.value || '';
-      }
-      const match = (calledNumber || '').match(/\+\d+/);
-      const cleanNumber = match ? match[0] : calledNumber;
-      const data = loadJSON(DATA_FILE, {});
-      const customer = data[cleanNumber] || {};
-      const prompt = customer.prompt || DEFAULT_PROMPT;
-      const summaryMobile = customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
-      const transferTo = customer.transfer_number || TRANSFER_NUMBER;
-      let transcript = '', smsSent = false, transferred = false;
-      const ws = new WebSocket(`wss://api.grok.com/v1/realtime?call_id=${callId}`, { headers: { Authorization: `Bearer ${XAI_API_KEY}` } });
-      ws.on('open', () => {
-        ws.send(JSON.stringify({ type: 'session.update', session: { voice: 'eve', instructions: prompt, turn_detection: { type: 'server_vad' } } }));
-        ws.send(JSON.stringify({ type: 'response.create' }));
-      });
-      ws.on('message', dataMsg => {
-        const msg = JSON.parse(dataMsg);
-        if (msg.transcript) transcript += msg.transcript + ' ';
-        if (!smsSent && transcript.includes('SUMMARY_READY')) {
-          smsSent = true;
-          const summary = transcript.replace(/SUMMARY_READY/g, '').replace(/TRANSFER_NOW/g, '').trim();
-          sendSms(summaryMobile, `Call summary (${cleanNumber}):\n${summary}`);
-          const d = loadJSON(DATA_FILE, {});
-          if (!d[cleanNumber]) d[cleanNumber] = { calls: [] };
-          if (!d[cleanNumber].calls) d[cleanNumber].calls = [];
-          d[cleanNumber].calls.unshift({ time: new Date().toLocaleString(), summary, recording: '' });
-          if (d[cleanNumber].calls.length > 100) d[cleanNumber].calls.length = 100;
-          saveJSON(DATA_FILE, d);
-        }
-        if (!transferred && transcript.includes('TRANSFER_NOW')) {
-          transferred = true;
-          transferCall(callId, transferTo);
-        }
-      });
-      ws.on('error', err => console.error(err));
-    }
-    res.writeHead(200); return res.end('ok');
-  }
+  
 
   if (path === '/recording' && req.method === 'POST') {
     let body = {};
