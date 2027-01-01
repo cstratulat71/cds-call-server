@@ -93,6 +93,15 @@ function parseBody(req) {
 }
 
 const server = http.createServer(async (req, res) => {
+  // One-time admin reset (remove after use)
+  if (req.url === '/reset-admin' && req.method === 'GET') {
+    const users = loadUsers();
+    users['cstratulat71@gmail.com'] = { password: hash('changeme123'), role: 'admin', name: 'Admin' };
+    saveUsers(users);
+    res.writeHead(200, {'Content-Type':'text/html'});
+    return res.end('<p>Admin reset. Email: cstratulat71@gmail.com<br>Password: changeme123<br><a href="/login">Go to login</a></p>');
+  }
+
   const url = new URL(req.url, `http://${req.headers.host}`);
   const path = url.pathname;
   const cookie = req.headers.cookie || '';
