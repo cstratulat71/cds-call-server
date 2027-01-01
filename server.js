@@ -102,7 +102,7 @@ function layout(title, content, email) {
       .status{display:inline-block;padding:4px 10px;border-radius:20px;font-size:0.8rem;background:#d1fae5;color:#065f46;}
     </style></head><body>
     <header><strong>CDS Call Services</strong>
-      <nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a><a href="/logout">Log out</a></nav>
+      <nav><a href="/portal">Calls</a><a href="/settings">Settings</a><a href="/profile">Profile</a><a href="/change-password">Password</a><a href="/logout">Log out</a></nav>
     </header>
     <div class="container">${content}</div></body></html>`;
 }
@@ -314,6 +314,31 @@ const server = http.createServer(async (req, res) => {
   
 
   
+
+  if (path === '/change-password' && req.method === 'GET') {
+    const content = `<h1>Change password</h1><div class="card"><form method="POST" action="/change-password">
+      <label>Current password</label><input name="current" type="password" required>
+      <label>New password</label><input name="new" type="password" required>
+      <button>Update password</button></form></div>`;
+    res.writeHead(200, {'Content-Type':'text/html'});
+    return res.end(layout('Change password', content, session.email));
+  }
+
+  if (path === '/change-password' && req.method === 'POST') {
+    let body = {};
+    const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
+    raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
+    const users = loadUsers();
+    const user = users[session.email];
+    if (user && user.password === hash(body.current)) {
+      user.password = hash(body.new);
+      saveUsers(users);
+      res.writeHead(302, {Location:'/portal'});
+      return res.end();
+    }
+    res.writeHead(200, {'Content-Type':'text/html'});
+    return res.end(layout('Change password', `<div class="card"><p style="color:#b91c1c;">Current password incorrect. <a href="/change-password">Try again</a></p></div>`, session.email));
+  }
 
   res.writeHead(404); res.end();
 });
