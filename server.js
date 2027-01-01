@@ -169,8 +169,8 @@ const server = http.createServer(async (req, res) => {
       calls = (c.calls||[]).map(call => ({...call, number: user.number, business: c.business_name||''}));
     }
     calls = calls.slice(0, 50);
-    const rows = calls.map(c => `<tr><td>${c.time||''}</td><td>${c.number||''}</td><td>${c.business||''}</td><td style="white-space:pre-wrap;">${c.summary||'—'}</td></tr>`).join('');
-    const content = `<h1>Call history</h1><div class="card"><table><thead><tr><th>Time</th><th>Number</th><th>Business</th><th>Summary</th></tr></thead><tbody>${rows||'<tr><td colspan="4">No calls yet</td></tr>'}</tbody></table></div>`;
+    const rows = calls.map(c => `<tr><td>${c.time||''}</td><td>${c.number||''}</td><td>${c.business||''}</td><td style="white-space:pre-wrap;">${c.summary||'—'}</td><td>${c.recording?`<a href="${c.recording}" target="_blank">Play</a>`:'—'}</td></tr>`).join('');
+    const content = `<h1>Call history</h1><div class="card"><table><thead><tr><th>Time</th><th>Number</th><th>Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="4">No calls yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Calls', content, session.email));
   }
@@ -283,7 +283,7 @@ const server = http.createServer(async (req, res) => {
           const d = loadJSON(DATA_FILE, {});
           if (!d[cleanNumber]) d[cleanNumber] = { calls: [] };
           if (!d[cleanNumber].calls) d[cleanNumber].calls = [];
-          d[cleanNumber].calls.unshift({ time: new Date().toLocaleString(), summary });
+          d[cleanNumber].calls.unshift({ time: new Date().toLocaleString(), summary, recording: '' });
           if (d[cleanNumber].calls.length > 100) d[cleanNumber].calls.length = 100;
           saveJSON(DATA_FILE, d);
         }
@@ -297,7 +297,32 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200); return res.end('ok');
   }
 
+  if (path === '/recording' && req.method === 'POST') {
+    let body = {};
+    const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
+    raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
+    const recordingUrl = body.RecordingUrl;
+    const called = (body.To || '').match(/\+\d+/);
+    const num = called ? called[0] : '';
+    if (recordingUrl && num) {
+      const data = loadJSON(DATA_FILE, {});
+      if (data[num] && data[num].calls && data[num].calls[0]) {
+        data[num].calls[0].recording = recordingUrl + '.mp3';
+        saveJSON(DATA_FILE, data);
+        console.log('Recording saved for', num);
+      }
+    }
+    res.writeHead(200); return res.end('ok');
+  }
+
   res.writeHead(404); res.end();
 });
+
+
+// To enable Twilio recording:
+// 1. In Twilio Console → Phone Numbers → your number → Voice Configuration
+// 2. Set "Record" to "Record from answer" or use a TwiML bin that records.
+// 3. Set Status Callback URL to https://cds-call-server.onrender.com/recording
+// The recording URL will then be available to store with the call.
 
 server.listen(PORT, () => console.log(`Professional portal on port ${PORT}`));
