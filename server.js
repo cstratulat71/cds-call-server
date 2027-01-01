@@ -32,13 +32,6 @@ function saveJSON(file, data) {
 function hash(pw) { return crypto.createHash('sha256').update(pw).digest('hex'); }
 function loadUsers() {
   const users = loadJSON(USERS_FILE, {});
-  // Force correct admin password on every start for now
-  users['cstratulat71@gmail.com'] = { password: hash('Wormald101!'), role: 'admin', name: 'Admin' };
-  saveJSON(USERS_FILE, users);
-  return users;
-}
-function loadUsers_OLD() {
-  const users = loadJSON(USERS_FILE, {});
   if (!users['cstratulat71@gmail.com']) {
     users['cstratulat71@gmail.com'] = { password: hash('changeme123'), role: 'admin', name: 'Admin' };
     saveJSON(USERS_FILE, users);
@@ -704,14 +697,6 @@ const server = http.createServer(async (req, res) => {
       console.error('Recording callback error', err.message || err);
     }
     res.writeHead(200); return res.end('ok');
-  }
-
-  if (path === '/fix-login') {
-    const users = loadUsers();
-    users['cstratulat71@gmail.com'] = { password: hash('Wormald101!'), role: 'admin', name: 'Admin' };
-    saveUsers(users);
-    res.writeHead(200, {'Content-Type':'text/html'});
-    return res.end('<p>Login fixed.<br>Email: cstratulat71@gmail.com<br>Password: Wormald101!<br><a href="/login">Login</a></p>');
   }
 
   if (!session) { res.writeHead(302, {Location:'/login'}); return res.end(); }
