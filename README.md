@@ -2,6 +2,51 @@
 
 Single-file Node server (`server.js`) for the CDS call portal.
 
+## Render environment variables
+
+Set these on the Render web service. Do not put keys or passwords in the repo.
+
+Required for persistence and admin login:
+
+- `SUPABASE_URL` — Supabase project URL
+- `SUPABASE_SERVICE_ROLE` — Supabase service role key (server-side only)
+- `ADMIN_EMAIL` — admin login email (defaults to `cstratulat71@gmail.com` if unset)
+- `ADMIN_PASSWORD` — admin login password. If this is missing, admin login is disabled. The admin password is never stored in Supabase or on disk.
+
+Required for calls, summaries, and recordings:
+
+- `XAI_API_KEY`
+- `TWILIO_ACCOUNT_SID`
+- `TWILIO_AUTH_TOKEN`
+- `TWILIO_FROM_NUMBER` (optional fallback From number)
+- `YOUR_MOBILE_NUMBER` (global summary SMS fallback)
+- `TRANSFER_NUMBER` (optional)
+
+Optional: `XAI_SUMMARY_MODEL` (defaults to `grok-4.7`).
+
+Customer portal logins are stored on each `customers` row inside `data.login` (`email`, `password_hash`, `role`). After deploy, re-save each customer with `POST /set-prompt` including `email` and `password` so they can log in.
+
+If `SUPABASE_SERVICE_ROLE` is missing, the server logs a warning and falls back to local `customers.json`. That fallback is for local development only; Render restarts wipe local files.
+
+### Supabase `customers.number` uniqueness
+
+Upserts use `POST /rest/v1/customers?on_conflict=number` with `Prefer: resolution=merge-duplicates,return=minimal`. `number` must be a primary key or have a unique constraint.
+
+Check existing constraints:
+
+```sql
+SELECT conname, pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE conrelid = 'public.customers'::regclass;
+```
+
+If `number` is not already `PRIMARY KEY` or `UNIQUE`, run:
+
+```sql
+ALTER TABLE public.customers
+  ADD CONSTRAINT customers_number_unique UNIQUE (number);
+```
+
 ## Call summaries
 
 When a call reaches `SUMMARY_READY`, or when the caller hangs up after speaking, the server asks xAI for a short plain-text summary and texts it from the called customer number. The SMS is GSM-7 and capped at 306 characters, in the form `<Business name> call: <short summary>` (or `call (ended early)`). If the model call fails, a trimmed caller transcript is sent instead.
