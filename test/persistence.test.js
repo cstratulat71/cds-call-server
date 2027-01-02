@@ -44,10 +44,17 @@ global.fetch = async (url, opts = {}) => {
     rows.set(body.number, body.data);
     return jsonResponse(201, '');
   }
+  if (method === 'DELETE') {
+    const parsed = new URL(href);
+    const filter = parsed.searchParams.get('number');
+    if (filter && filter.startsWith('eq.')) rows.delete(filter.slice(3));
+    return jsonResponse(204, '');
+  }
   return jsonResponse(405, { message: 'method not allowed' });
 };
 
 const serverModule = require('../server');
+
 
 function request(port, method, url, body, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -77,6 +84,29 @@ function cookieFrom(res) {
   const list = Array.isArray(raw) ? raw : [raw];
   const match = String(list.find(Boolean) || '').match(/session=([^;]+)/);
   return match ? `session=${match[1]}` : '';
+}
+
+function formRequest(port, method, url, payload, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: url,
+      method,
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Length': Buffer.byteLength(payload),
+        ...headers
+      }
+    }, res => {
+      let data = '';
+      res.on('data', c => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body: data, headers: res.headers }));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
 }
 
 describe('Supabase persistence and login', () => {
@@ -255,5 +285,207 @@ describe('Supabase persistence and login', () => {
     assert.equal(stored.calls.length, 1);
     assert.equal(stored.calls[0].summary, 'kept');
     assert.equal(stored.login.email, 'keep@example.com');
+  });
+
+  it('updates the existing customer when set-prompt omits the plus sign', async () => {
+    rows.set('+15550007777', {
+      business_name: 'Plus Co',
+      prompt: 'Original prompt',
+      calls: [{ timeIso: '2027-01-01T00:00:00.000Z', summary: 'kept', recording: '' }],
+      login: {
+        email: 'plus@example.com',
+        password_hash: crypto.createHash('sha256').update('plus-secret').digest('hex'),
+        role: 'customer'
+      }
+    });
+    const updated = await request(port, 'POST', '/set-prompt', {
+      number: '15550007777',
+      prompt: 'Updated prompt',
+      business_name: 'Plus Co'
+    });
+    assert.equal(updated.status, 200);
+    assert.equal(rows.has('15550007777'), false);
+    assert.equal(rows.has('+15550007777'), true);
+    const stored = rows.get('+15550007777');
+    assert.equal(stored.prompt, 'Updated prompt');
+    assert.equal(stored.calls.length, 1);
+    assert.equal(stored.login.email, 'plus@example.com');
+  });
+
+  it('lets an admin edit a customer profile without creating a duplicate row', async () => {
+    rows.set('+19452125796', {
+      business_name: 'Inter Jump',
+      prompt: 'Original Inter Jump prompt',
+      calls: [
+        { timeIso: '2027-01-01T00:00:00.000Z', summary: 'one', recording: '/recordings/REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', recordingSid: 'REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+        { timeIso: '2027-01-01T01:00:00.000Z', summary: 'two', recording: '' }
+      ],
+      login: {
+        email: 'interjump@example.com',
+        password_hash: crypto.createHash('sha256').update('jump-secret').digest('hex'),
+        role: 'customer'
+      }
+    });
+    const login = await request(port, 'POST', '/login', {
+      email: 'admin@example.com',
+      password: 'admin-test-password'
+    });
+    const cookie = cookieFrom(login);
+    const saved = await formRequest(
+      port,
+      'POST',
+      '/view-profile',
+      `number=${encodeURIComponent('+19452125796')}&business_name=${encodeURIComponent('Inter Jump Updated')}&prompt=${encodeURIComponent('Updated Inter Jump prompt')}`,
+      { Cookie: cookie }
+    );
+    assert.equal(saved.status, 302);
+    assert.equal([...rows.keys()].filter(key => String(key).includes('19452125796')).length, 1);
+    assert.equal(rows.has('+19452125796'), true);
+    const stored = rows.get('+19452125796');
+    assert.equal(stored.business_name, 'Inter Jump Updated');
+    assert.equal(stored.prompt, 'Updated Inter Jump prompt');
+    assert.equal(stored.calls.length, 2);
+    assert.equal(stored.login.email, 'interjump@example.com');
+    assert.equal(stored.calls[0].recordingSid, 'REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  });
+
+  it('lets a customer edit their own profile without creating a duplicate row', async () => {
+    const created = await request(port, 'POST', '/set-prompt', {
+      number: '+15550008888',
+      prompt: 'Hello',
+      email: 'self@example.com',
+      password: 'self-secret',
+      business_name: 'Self Co'
+    });
+    assert.equal(created.status, 200);
+    const login = await request(port, 'POST', '/login', {
+      email: 'self@example.com',
+      password: 'self-secret'
+    });
+    const saved = await formRequest(
+      port,
+      'POST',
+      '/profile',
+      `business_name=${encodeURIComponent('Self Co Updated')}&prompt=${encodeURIComponent('Updated self prompt')}`,
+      { Cookie: cookieFrom(login) }
+    );
+    assert.equal(saved.status, 302);
+    assert.equal(rows.has('+15550008888'), true);
+    assert.equal(rows.has('15550008888'), false);
+    const stored = rows.get('+15550008888');
+    assert.equal(stored.business_name, 'Self Co Updated');
+    assert.equal(stored.prompt, 'Updated self prompt');
+    assert.equal(stored.login.email, 'self@example.com');
+  });
+
+  it('merges a no-plus duplicate into the original customer and keeps login and calls', async () => {
+    rows.set('+19452125796', {
+      business_name: 'Inter Jump',
+      prompt: 'Original Inter Jump prompt',
+      calls: [{ timeIso: '2027-01-01T00:00:00.000Z', summary: 'kept call', recording: '/recordings/REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', recordingSid: 'REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }],
+      login: {
+        email: 'interjump@example.com',
+        password_hash: 'scrypt$salt$hash',
+        role: 'customer'
+      }
+    });
+    rows.set(' 19452125796', {
+      business_name: 'Inter Jump Edited',
+      prompt: 'Edited Inter Jump prompt',
+      calls: []
+    });
+    const login = await request(port, 'POST', '/login', {
+      email: 'admin@example.com',
+      password: 'admin-test-password'
+    });
+    const customers = await request(port, 'GET', '/customers', null, { Cookie: cookieFrom(login) });
+    assert.equal(customers.status, 200);
+    assert.equal(rows.has(' 19452125796'), false);
+    assert.equal(rows.has('19452125796'), false);
+    assert.equal(rows.has('+19452125796'), true);
+    const stored = rows.get('+19452125796');
+    assert.equal(stored.business_name, 'Inter Jump Edited');
+    assert.equal(stored.prompt, 'Edited Inter Jump prompt');
+    assert.equal(stored.calls.length, 1);
+    assert.equal(stored.calls[0].summary, 'kept call');
+    assert.equal(stored.login.email, 'interjump@example.com');
+    assert.equal(stored.login.password_hash, 'scrypt$salt$hash');
+    assert.match(customers.body, /\+19452125796/);
+    assert.doesNotMatch(customers.body, />19452125796</);
+  });
+
+  it('also merges a duplicate stored without a plus or leading space', async () => {
+    rows.set('+19452125796', {
+      business_name: 'Inter Jump',
+      prompt: 'Original Inter Jump prompt',
+      calls: [{ summary: 'kept call' }],
+      login: {
+        email: 'interjump@example.com',
+        password_hash: 'scrypt$salt$hash',
+        role: 'customer'
+      }
+    });
+    rows.set('19452125796', {
+      business_name: 'Inter Jump Edited',
+      prompt: 'Edited Inter Jump prompt',
+      calls: []
+    });
+    await serverModule.normalizeStoredCustomers();
+    assert.equal(rows.has('19452125796'), false);
+    const stored = rows.get('+19452125796');
+    assert.equal(stored.business_name, 'Inter Jump Edited');
+    assert.equal(stored.calls.length, 1);
+    assert.equal(stored.login.email, 'interjump@example.com');
+  });
+
+  it('rejects customer delete without an admin session', async () => {
+    rows.set('+15550009999', { business_name: 'Delete Me', calls: [] });
+    const unauthenticated = await formRequest(port, 'POST', '/delete-customer', 'number=%2B15550009999');
+    assert.equal(unauthenticated.status, 302);
+    assert.equal(unauthenticated.headers.location, '/login');
+    assert.equal(rows.has('+15550009999'), true);
+
+    await request(port, 'POST', '/set-prompt', {
+      number: '+15550001112',
+      prompt: 'Hello',
+      email: 'nodelete@example.com',
+      password: 'customer-secret',
+      business_name: 'No Delete'
+    });
+    const customerLogin = await request(port, 'POST', '/login', {
+      email: 'nodelete@example.com',
+      password: 'customer-secret'
+    });
+    const forbidden = await formRequest(
+      port,
+      'POST',
+      '/delete-customer',
+      'number=%2B15550009999',
+      { Cookie: cookieFrom(customerLogin) }
+    );
+    assert.equal(forbidden.status, 403);
+    assert.equal(rows.has('+15550009999'), true);
+  });
+
+  it('lets an admin delete a customer after confirmation is posted', async () => {
+    rows.set('+15550009998', {
+      business_name: 'Gone Co',
+      calls: [{ summary: 'bye' }],
+      login: { email: 'gone@example.com', password_hash: 'x', role: 'customer' }
+    });
+    const login = await request(port, 'POST', '/login', {
+      email: 'admin@example.com',
+      password: 'admin-test-password'
+    });
+    const deleted = await formRequest(
+      port,
+      'POST',
+      '/delete-customer',
+      'number=%2B15550009998',
+      { Cookie: cookieFrom(login) }
+    );
+    assert.equal(deleted.status, 302);
+    assert.equal(deleted.headers.location, '/customers');
+    assert.equal(rows.has('+15550009998'), false);
   });
 });
