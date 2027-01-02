@@ -774,14 +774,14 @@ function ensureCallIds(data) {
 }
 function recordingActionsHtml(call, number, redirectTo) {
   const href = playHref(call);
-  const play = href ? `<a href="${href}" target="_blank">Play</a>` : '—';
+  const play = href ? `<a class="btn-call btn-play" href="${href}" target="_blank">Play</a>` : '—';
   const callId = callStableId(call);
   if (!callId) return play;
   return `${play} <form method="POST" action="/delete-call" onsubmit="return confirm('Delete this call and its recording? This can\\'t be undone');" style="display:inline;margin:0 0 0 8px;">
     <input type="hidden" name="call_id" value="${escapeHtml(callId)}">
     <input type="hidden" name="number" value="${escapeHtml(number || '')}">
     <input type="hidden" name="redirect" value="${escapeHtml(redirectTo || '/portal')}">
-    <button class="btn-danger" type="submit">Delete</button>
+    <button class="btn-call btn-danger" type="submit">Delete</button>
   </form>`;
 }
 function safeCallDeleteRedirect(value, fallback) {
@@ -1012,6 +1012,9 @@ function layout(title, content, email, user) {
       button,.btn{background:#0A1628;color:white;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;font-weight:600;}
       .btn-secondary{background:#6b7280;}
       .btn-danger{background:#b91c1c;padding:6px 10px;font-size:0.85rem;}
+      .btn-call{display:inline-block;color:white;border:none;padding:6px 10px;border-radius:8px;cursor:pointer;font-weight:600;font-size:0.85rem;line-height:1.2;font-family:inherit;text-decoration:none;vertical-align:middle;}
+      .btn-call:hover{filter:brightness(0.92);}
+      .btn-play{background:#1f3a68;}
       .status{display:inline-block;padding:4px 10px;border-radius:20px;font-size:0.8rem;background:#d1fae5;color:#065f46;}
       details{margin-top:8px;}
       details summary{cursor:pointer;color:#0A1628;font-weight:600;}
