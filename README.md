@@ -78,4 +78,6 @@ Elastic SIP Trunk numbers (for example Inter Jump `+19452125796`) do not send a 
 
 The portal never links to raw `api.twilio.com` URLs. **Play** goes to `GET /recordings/:recordingSid`, which requires the existing session login, checks that the user is an admin or owns that number, and streams the mp3 from Twilio.
 
+Each call row also has a **Delete** button. After confirmation, `POST /delete-call` removes that call from the customer's stored history and, when Twilio credentials are set, deletes the recording through the Twilio REST API. If the Twilio delete fails, the history entry is still removed and the error is logged. Customers can delete only their own calls. Admins can delete a call while viewing that customer. Calls are identified by a stable `id`, not by list position.
+
 No extra Render or Twilio settings are required if recording is already enabled on the TwiML Dial (`recordingStatusCallback` → `/recording`) and on the SIP trunk, and the existing Twilio credentials are set.
