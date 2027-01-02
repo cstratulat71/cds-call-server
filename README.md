@@ -30,7 +30,7 @@ If `SUPABASE_SERVICE_ROLE` is missing, the server logs a warning and falls back 
 
 ### Phone numbers
 
-Customer phone numbers are stored and looked up in E.164 form (`+1XXXXXXXXXX`). `19452125796`, `+19452125796`, and `1 9452125796` all resolve to the same customer. On startup, and again when an admin opens **Customers**, the server merges any leftover non-E.164 duplicate rows into the `+` row: profile edits from the duplicate are kept, while the original row's calls, recordings, and `data.login` stay in place. The leftover duplicate row is then deleted.
+Customer phone numbers are stored and looked up in E.164 form (`+1XXXXXXXXXX`). `19452125796`, `+19452125796`, and `1 9452125796` all resolve to the same customer. Local US input such as `2143931227` or `(214) 393-1227` is stored as `+12143931227`. Summary SMS and transfer numbers are normalized the same way, including values that were saved with a leading space instead of `+`. On startup, and again when an admin opens **Customers**, the server merges any leftover non-E.164 duplicate rows into the `+` row and rewrites `summary_mobile` and `transfer_number` to E.164 even when a customer has no duplicate. Profile edits from the duplicate are kept, while the original row's calls, recordings, and `data.login` stay in place. The leftover duplicate row is then deleted.
 
 Admin users can delete a customer from **Customers** or from that customer's view page. Delete requires the admin session and a confirmation prompt.
 
