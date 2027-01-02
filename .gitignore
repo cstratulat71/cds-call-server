@@ -1,3 +1,6 @@
 node_modules/
 npm-debug.log
 .DS_Store
+.env
+customers.json
+pending-signups.json

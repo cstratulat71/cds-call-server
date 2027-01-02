@@ -33,6 +33,9 @@ global.fetch = async (url, opts = {}) => {
     if (failTwilioDelete) return jsonResponse(500, 'twilio delete failed');
     return jsonResponse(204, '');
   }
+  if (href.startsWith('https://supabase.test/rest/v1/pending_signups')) {
+    return jsonResponse(200, []);
+  }
   if (!href.startsWith('https://supabase.test/rest/v1/customers')) {
     return originalFetch(url, opts);
   }
