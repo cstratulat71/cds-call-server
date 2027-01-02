@@ -774,15 +774,15 @@ function ensureCallIds(data) {
 }
 function recordingActionsHtml(call, number, redirectTo) {
   const href = playHref(call);
-  const play = href ? `<a class="btn-call btn-play" href="${href}" target="_blank">Play</a>` : '—';
+  const play = href ? `<a class="btn-call btn-play" href="${href}" target="_blank">Play</a>` : '<span class="call-actions-empty">—</span>';
   const callId = callStableId(call);
-  if (!callId) return play;
-  return `${play} <form method="POST" action="/delete-call" onsubmit="return confirm('Delete this call and its recording? This can\\'t be undone');" style="display:inline;margin:0 0 0 8px;">
+  if (!callId) return `<span class="call-actions">${play}</span>`;
+  return `<span class="call-actions">${play}<form method="POST" action="/delete-call" onsubmit="return confirm('Delete this call and its recording? This can\\'t be undone');">
     <input type="hidden" name="call_id" value="${escapeHtml(callId)}">
     <input type="hidden" name="number" value="${escapeHtml(number || '')}">
     <input type="hidden" name="redirect" value="${escapeHtml(redirectTo || '/portal')}">
     <button class="btn-call btn-danger" type="submit">Delete</button>
-  </form>`;
+  </form></span>`;
 }
 function safeCallDeleteRedirect(value, fallback) {
   const raw = String(value || '');
@@ -1000,10 +1000,15 @@ function layout(title, content, email, user) {
         nav{margin-top:10px;display:flex;flex-wrap:wrap;gap:12px;}
         nav a{margin-left:0;}
         .container{padding:0 12px;margin:16px auto;}
+        .card{padding:8px;}
         table{font-size:0.9rem;}
-        th,td{padding:8px 6px;}
+        th,td{padding:8px 4px;}
+        .calls-table{table-layout:fixed;}
+        .calls-table th,.calls-table td{overflow-wrap:anywhere;}
+        .calls-table .recording-cell{width:112px;overflow-wrap:normal;}
+        .calls-table .col-number,.calls-table .col-business{display:none;}
       }
-      .card{background:white;border-radius:12px;padding:24px;margin-bottom:20px;border:1px solid #e5e7eb;}
+      .card{background:white;border-radius:12px;padding:24px;margin-bottom:20px;border:1px solid #e5e7eb;overflow-x:auto;}
       h1,h2{color:#0A1628;margin-top:0;}
       table{width:100%;border-collapse:collapse;}
       th,td{text-align:left;padding:12px;border-bottom:1px solid #eee;}
@@ -1012,7 +1017,11 @@ function layout(title, content, email, user) {
       button,.btn{background:#0A1628;color:white;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;font-weight:600;}
       .btn-secondary{background:#6b7280;}
       .btn-danger{background:#b91c1c;padding:6px 10px;font-size:0.85rem;}
-      .btn-call{display:inline-block;color:white;border:none;padding:6px 10px;border-radius:8px;cursor:pointer;font-weight:600;font-size:0.85rem;line-height:1.2;font-family:inherit;text-decoration:none;vertical-align:middle;}
+      .calls-table{width:100%;}
+      .recording-cell{white-space:nowrap;width:1%;}
+      .call-actions{display:inline-flex;flex-wrap:nowrap;align-items:center;gap:6px;white-space:nowrap;vertical-align:middle;}
+      .call-actions form{display:inline-flex;align-items:center;margin:0;padding:0;}
+      .btn-call{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:24px;color:white;border:none;padding:4px 8px;border-radius:8px;cursor:pointer;font-weight:600;font-size:0.75rem;line-height:1;font-family:inherit;text-decoration:none;vertical-align:middle;}
       .btn-call:hover{filter:brightness(0.92);}
       .btn-play{background:#1f3a68;}
       .status{display:inline-block;padding:4px 10px;border-radius:20px;font-size:0.8rem;background:#d1fae5;color:#065f46;}
@@ -1292,9 +1301,9 @@ const server = http.createServer(async (req, res) => {
     calls = calls.slice(0, 50);
     const rows = calls.map(c => {
       const transcript = c.transcript ? `<details><summary>Full transcript</summary><div style="white-space:pre-wrap;margin-top:8px;">${escapeHtml(c.transcript)}</div></details>` : '';
-      return `<tr><td>${escapeHtml(c.time||'')}</td><td>${escapeHtml(c.number||'')}</td><td>${escapeHtml(c.business||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(c.summary||'—')}${transcript}</td><td>${recordingActionsHtml(c, c.number, '/portal')}</td></tr>`;
+      return `<tr><td>${escapeHtml(c.time||'')}</td><td class="col-number">${escapeHtml(c.number||'')}</td><td class="col-business">${escapeHtml(c.business||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(c.summary||'—')}${transcript}</td><td class="recording-cell">${recordingActionsHtml(c, c.number, '/portal')}</td></tr>`;
     }).join('');
-    const content = `<h1>Call history</h1><div class="card"><table><thead><tr><th>Time</th><th>Number</th><th>Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="4">No calls yet</td></tr>'}</tbody></table></div>`;
+    const content = `<h1>Call history</h1><div class="card"><table class="calls-table"><thead><tr><th>Time</th><th class="col-number">Number</th><th class="col-business">Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="5">No calls yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Calls', content, session.email, user));
   }
@@ -1434,10 +1443,10 @@ const server = http.createServer(async (req, res) => {
     const match = findCustomerEntry(data, num);
     const c = (match && match.data) || {};
     const calls = (c.calls||[]).map(call => {
-      return `<tr><td>${escapeHtml(call.time||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(call.summary||'')}</td><td>${recordingActionsHtml(call, num, '/view?number=' + encodeURIComponent(num))}</td></tr>`;
+      return `<tr><td>${escapeHtml(call.time||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(call.summary||'')}</td><td class="recording-cell">${recordingActionsHtml(call, num, '/view?number=' + encodeURIComponent(num))}</td></tr>`;
     }).join('');
     const content = `<h1>${escapeHtml(c.business_name || num)}</h1><p><a href="/customers">&larr; Back to customers</a></p>
-      <div class="card"><h2>Calls</h2><table><thead><tr><th>Time</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${calls||'<tr><td colspan="3">No calls</td></tr>'}</tbody></table></div>
+      <div class="card"><h2>Calls</h2><table class="calls-table"><thead><tr><th>Time</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${calls||'<tr><td colspan="3">No calls</td></tr>'}</tbody></table></div>
       <div class="card"><h2>Settings</h2>
         <form method="POST" action="/view-settings">
           <input type="hidden" name="number" value="${escapeHtml(num)}">
