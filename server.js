@@ -4,6 +4,8 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const dns = require('dns').promises;
+const net = require('net');
 const Stripe = require('stripe');
 
 const PORT = process.env.PORT || 3000;
@@ -18,6 +20,24 @@ const SMS_MAX_CHARS = 306;
 const SHORT_SUMMARY_MAX_CHARS = 280;
 const XAI_SUMMARY_TIMEOUT_MS = 15000;
 const MISSED_CALL_SUMMARY = 'Missed/hung up - no message';
+const WEBSITE_USER_AGENT = 'Mozilla/5.0 (compatible; CDSCallServices/1.0; +https://cdscalls.com)';
+const WEBSITE_TIMEOUT_MS = 8000;
+const WEBSITE_MAX_BYTES = 500 * 1024;
+const WEBSITE_MAX_EXTRA_PAGES = 4;
+const WEBSITE_MAX_REDIRECTS = 3;
+const WEBSITE_SUMMARY_MAX_CHARS = 2500;
+const WEBSITE_TEXT_MAX_CHARS = 20000;
+const XAI_WEBSITE_TIMEOUT_MS = 20000;
+const WEBSITE_PAGE_KEYWORDS = ['about', 'service', 'pricing', 'price', 'contact', 'faq', 'hours', 'hour'];
+const WEBSITE_FETCH_ERROR = 'We saved your details, but could not read the website. The AI instructions were left unchanged.';
+const WEBSITE_INVALID_ERROR = 'Please enter a valid website address, such as https://example.com';
+const SUMMARY_EMAIL_INVALID_ERROR = 'Please enter a valid email address for call summaries.';
+const SUMMARY_EMAIL_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const SUMMARY_EMAIL_FALLBACK_MS = 11 * 60 * 1000;
+const DEFAULT_EMAIL_FROM = 'hello@cdscalls.com';
+const DEFAULT_EMAIL_FROM_NAME = 'CDS Call Services';
+const DEFAULT_PORTAL_BASE_URL = 'https://cds-call-server.onrender.com';
+const SUMMARY_EMAIL_TIMERS = new Map();
 
 const DEFAULT_SUPABASE_URL = 'https://vinspzmssigbpjjrwxgg.supabase.co';
 const DATA_FILE = path.join(process.cwd(), 'customers.json'); // local fallback only
@@ -310,10 +330,15 @@ function mergeCustomerRecords(keeper, donor, { overlayDonorProfile = false } = {
     if (extra.summary_mobile) next.summary_mobile = extra.summary_mobile;
     if (extra.summary_email) next.summary_email = extra.summary_email;
     if (extra.transfer_number) next.transfer_number = extra.transfer_number;
+    if (!next.summary_email && extra.business_email) next.summary_email = extra.business_email;
+    if (extra.website) next.website = extra.website;
+    if (extra.website_summary) next.website_summary = extra.website_summary;
+    if (extra.website_fetched_at) next.website_fetched_at = extra.website_fetched_at;
   } else {
-    for (const field of ['business_name', 'prompt', 'summary_mobile', 'summary_email', 'transfer_number']) {
+    for (const field of ['business_name', 'prompt', 'summary_mobile', 'summary_email', 'transfer_number', 'website', 'website_summary', 'website_fetched_at']) {
       if (!next[field] && extra[field]) next[field] = extra[field];
     }
+    if (!next.summary_email && extra.business_email) next.summary_email = extra.business_email;
   }
   if (!next.prompt && extra.prompt) next.prompt = extra.prompt;
   next.calls = mergeCustomerCalls(base.calls, extra.calls);
@@ -564,6 +589,525 @@ function escapeHtml(value) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+let websiteFetchImpl = (...args) => fetch(...args);
+let websiteLookupImpl = (hostname, options) => dns.lookup(hostname, options);
+let websiteSummarizerOverride = null;
+const WEBSITE_REFRESH_JOBS = new Map();
+const WEBSITE_REFRESH_RESULTS = new Map();
+
+function setWebsiteFetchForTests(fn) {
+  websiteFetchImpl = fn || ((...args) => fetch(...args));
+}
+function setWebsiteLookupForTests(fn) {
+  websiteLookupImpl = fn || ((hostname, options) => dns.lookup(hostname, options));
+}
+function setWebsiteSummarizerForTests(fn) {
+  websiteSummarizerOverride = fn || null;
+}
+function waitForWebsiteRefreshForTests(number) {
+  const canonical = canonicalCustomerNumber(number) || String(number || '');
+  if (WEBSITE_REFRESH_JOBS.has(canonical)) return WEBSITE_REFRESH_JOBS.get(canonical);
+  if (WEBSITE_REFRESH_RESULTS.has(canonical)) return Promise.resolve(WEBSITE_REFRESH_RESULTS.get(canonical));
+  return Promise.resolve({ ok: true, skipped: true });
+}
+
+function isValidSummaryEmail(value) {
+  const email = normalizeEmail(value);
+  if (!email) return true;
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+function normalizeSummaryEmail(value) {
+  const email = normalizeEmail(value);
+  if (!email) return '';
+  return isValidSummaryEmail(email) ? email : null;
+}
+function customerSummaryEmail(customer) {
+  return normalizeSummaryEmail((customer && (customer.summary_email || customer.business_email)) || '') || '';
+}
+function summaryEmailPlaceholder(customer, fallbackEmail) {
+  const login = customerLogin(customer);
+  return (login && login.email) || normalizeEmail(fallbackEmail) || '';
+}
+function normalizeWebsiteUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return { ok: true, url: '' };
+  let candidate = raw;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) candidate = `https://${candidate}`;
+  let parsed;
+  try { parsed = new URL(candidate); } catch { return { ok: false, url: '', error: WEBSITE_INVALID_ERROR }; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, url: '', error: WEBSITE_INVALID_ERROR };
+  }
+  if (!parsed.hostname) return { ok: false, url: '', error: WEBSITE_INVALID_ERROR };
+  parsed.hash = '';
+  return { ok: true, url: parsed.toString() };
+}
+function ipv4ToInt(ip) {
+  const parts = String(ip || '').split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
+}
+function ipv4InCidr(ipInt, base, bits) {
+  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+  return (ipInt & mask) === (ipv4ToInt(base) & mask);
+}
+function isPrivateIpv4(ip) {
+  const n = ipv4ToInt(ip);
+  if (n == null) return true;
+  return ipv4InCidr(n, '0.0.0.0', 8)
+    || ipv4InCidr(n, '10.0.0.0', 8)
+    || ipv4InCidr(n, '100.64.0.0', 10)
+    || ipv4InCidr(n, '127.0.0.0', 8)
+    || ipv4InCidr(n, '169.254.0.0', 16)
+    || ipv4InCidr(n, '172.16.0.0', 12)
+    || ipv4InCidr(n, '192.0.0.0', 24)
+    || ipv4InCidr(n, '192.0.2.0', 24)
+    || ipv4InCidr(n, '192.168.0.0', 16)
+    || ipv4InCidr(n, '198.18.0.0', 15)
+    || ipv4InCidr(n, '198.51.100.0', 24)
+    || ipv4InCidr(n, '203.0.113.0', 24)
+    || ipv4InCidr(n, '224.0.0.0', 4)
+    || ipv4InCidr(n, '240.0.0.0', 4);
+}
+function expandIpv6(ip) {
+  const raw = String(ip || '').toLowerCase();
+  if (!raw.includes(':')) return '';
+  const [head, tail] = raw.split('::');
+  const headParts = head ? head.split(':') : [];
+  const tailParts = tail ? tail.split(':') : [];
+  if (raw.includes('::')) {
+    const missing = 8 - headParts.length - tailParts.length;
+    if (missing < 0) return '';
+    return [...headParts, ...Array(missing).fill('0'), ...tailParts].map(part => part.padStart(4, '0')).join(':');
+  }
+  if (headParts.length !== 8) return '';
+  return headParts.map(part => part.padStart(4, '0')).join(':');
+}
+function isPrivateIp(ip) {
+  const value = String(ip || '').trim().toLowerCase();
+  if (!value) return true;
+  if (net.isIP(value) === 4) return isPrivateIpv4(value);
+  if (net.isIP(value) !== 6) return true;
+  const mapped = value.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return isPrivateIpv4(mapped[1]);
+  const expanded = expandIpv6(value);
+  if (!expanded) return true;
+  if (expanded === '0000:0000:0000:0000:0000:0000:0000:0001' || expanded === '0000:0000:0000:0000:0000:0000:0000:0000') return true;
+  const first = parseInt(expanded.slice(0, 4), 16);
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if (expanded.startsWith('2001:0db8:')) return true;
+  return false;
+}
+function hostnameLooksPrivate(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  if (host === 'metadata.google.internal' || host === 'metadata') return true;
+  if (net.isIP(host)) return isPrivateIp(host);
+  return false;
+}
+async function assertPublicHttpUrl(urlString) {
+  let parsed;
+  try { parsed = new URL(urlString); } catch {
+    const err = new Error('invalid website url');
+    err.code = 'WEBSITE_BLOCKED';
+    throw err;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const err = new Error('blocked website scheme');
+    err.code = 'WEBSITE_BLOCKED';
+    throw err;
+  }
+  if (parsed.username || parsed.password) {
+    const err = new Error('blocked website credentials');
+    err.code = 'WEBSITE_BLOCKED';
+    throw err;
+  }
+  if (hostnameLooksPrivate(parsed.hostname)) {
+    const err = new Error('blocked private website host');
+    err.code = 'WEBSITE_BLOCKED';
+    throw err;
+  }
+  let records;
+  try {
+    records = await websiteLookupImpl(parsed.hostname, { all: true });
+  } catch (err) {
+    const lookupErr = new Error('website host lookup failed');
+    lookupErr.code = 'WEBSITE_FETCH';
+    lookupErr.cause = err;
+    throw lookupErr;
+  }
+  const addresses = Array.isArray(records) ? records : [records];
+  if (!addresses.length) {
+    const err = new Error('website host lookup failed');
+    err.code = 'WEBSITE_FETCH';
+    throw err;
+  }
+  for (const record of addresses) {
+    const address = record && record.address ? record.address : record;
+    if (isPrivateIp(address)) {
+      const err = new Error('blocked private website address');
+      err.code = 'WEBSITE_BLOCKED';
+      throw err;
+    }
+  }
+  return parsed;
+}
+function decodeHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return n > 0 && n < 65536 ? String.fromCharCode(n) : ' ';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, code) => {
+      const n = parseInt(code, 16);
+      return n > 0 && n < 65536 ? String.fromCharCode(n) : ' ';
+    });
+}
+function htmlToText(html) {
+  return decodeHtmlEntities(String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<svg[\s\S]*?<\/svg>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/(p|div|h[1-6]|li|tr|section|article|header|footer|br)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' '))
+    .replace(/\s+\n/g, '\n')
+    .trim();
+}
+function sameWebsiteHost(left, right) {
+  const normalize = host => String(host || '').trim().toLowerCase().replace(/^www\./, '');
+  return Boolean(normalize(left)) && normalize(left) === normalize(right);
+}
+function extractWebsiteLinks(html, baseUrl) {
+  const links = [];
+  const seen = new Set();
+  const re = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  let match;
+  while ((match = re.exec(String(html || '')))) {
+    let resolved;
+    try { resolved = new URL(match[1], baseUrl); } catch { continue; }
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') continue;
+    resolved.hash = '';
+    const href = resolved.toString();
+    if (seen.has(href)) continue;
+    seen.add(href);
+    links.push(resolved);
+  }
+  return links;
+}
+function scoreWebsiteLink(url) {
+  const haystack = `${url.pathname} ${url.search}`.toLowerCase();
+  let score = 0;
+  for (const keyword of WEBSITE_PAGE_KEYWORDS) {
+    if (haystack.includes(keyword)) score += 1;
+  }
+  return score;
+}
+function pickInternalWebsitePages(html, homepageUrl, limit = WEBSITE_MAX_EXTRA_PAGES) {
+  let homepage;
+  try { homepage = new URL(homepageUrl); } catch { return []; }
+  const ranked = extractWebsiteLinks(html, homepageUrl)
+    .filter(link => sameWebsiteHost(link.hostname, homepage.hostname))
+    .filter(link => link.toString() !== homepage.toString())
+    .map(link => ({ url: link.toString(), score: scoreWebsiteLink(link) }))
+    .filter(item => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.url.localeCompare(b.url));
+  const picked = [];
+  const seen = new Set();
+  for (const item of ranked) {
+    if (seen.has(item.url)) continue;
+    seen.add(item.url);
+    picked.push(item.url);
+    if (picked.length >= limit) break;
+  }
+  return picked;
+}
+async function readFetchBodyLimited(res, limit) {
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > limit) {
+        try { await reader.cancel(); } catch {}
+        const err = new Error('website page too large');
+        err.code = 'WEBSITE_FETCH';
+        throw err;
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  const text = typeof res.text === 'function' ? await res.text() : '';
+  if (Buffer.byteLength(text) > limit) {
+    const err = new Error('website page too large');
+    err.code = 'WEBSITE_FETCH';
+    throw err;
+  }
+  return text;
+}
+async function fetchWebsitePage(urlString) {
+  let current = urlString;
+  for (let hop = 0; hop <= WEBSITE_MAX_REDIRECTS; hop++) {
+    await assertPublicHttpUrl(current);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WEBSITE_TIMEOUT_MS);
+    try {
+      const res = await websiteFetchImpl(current, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': WEBSITE_USER_AGENT,
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8'
+        }
+      });
+      const status = res.status || res.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        const location = res.headers && typeof res.headers.get === 'function'
+          ? res.headers.get('location')
+          : (res.headers && (res.headers.location || res.headers.Location));
+        if (!location) {
+          const err = new Error('website redirect missing location');
+          err.code = 'WEBSITE_FETCH';
+          throw err;
+        }
+        current = new URL(location, current).toString();
+        continue;
+      }
+      if (status < 200 || status >= 300) {
+        const err = new Error(`website fetch failed (${status})`);
+        err.code = 'WEBSITE_FETCH';
+        throw err;
+      }
+      const html = await readFetchBodyLimited(res, WEBSITE_MAX_BYTES);
+      return { url: current, html };
+    } catch (err) {
+      if (err && err.code) throw err;
+      const wrapped = new Error(err && err.name === 'AbortError' ? 'website fetch timed out' : 'website fetch failed');
+      wrapped.code = 'WEBSITE_FETCH';
+      wrapped.cause = err;
+      throw wrapped;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const err = new Error('too many website redirects');
+  err.code = 'WEBSITE_FETCH';
+  throw err;
+}
+function clipWebsiteSummary(text) {
+  return stripCallTokens(String(text || '').replace(/[*_`#]+/g, '')).slice(0, WEBSITE_SUMMARY_MAX_CHARS).trim();
+}
+function summarizeWebsiteText(pageText, { businessName, website } = {}) {
+  if (websiteSummarizerOverride) {
+    return Promise.resolve(websiteSummarizerOverride(pageText, { businessName, website }));
+  }
+  return new Promise(resolve => {
+    if (!XAI_API_KEY) {
+      console.log('Website summary skipped; XAI_API_KEY missing');
+      return resolve('');
+    }
+    const payload = JSON.stringify({
+      model: XAI_SUMMARY_MODEL,
+      temperature: 0.1,
+      max_completion_tokens: 700,
+      reasoning_effort: 'low',
+      messages: [
+        {
+          role: 'system',
+          content: 'Extract a concise factual business knowledge block from the website text. Include only facts that are explicitly stated: services, service area, hours, prices if stated, contact details, and FAQs. Do not invent, guess, or add marketing language. If a detail is missing, omit it. Plain text only, no markdown, under 2500 characters.'
+        },
+        {
+          role: 'user',
+          content: `Business: ${businessName || 'unknown'}\nWebsite: ${website || 'unknown'}\nWebsite text:\n${String(pageText || '').slice(0, WEBSITE_TEXT_MAX_CHARS)}`
+        }
+      ]
+    });
+    const req = https.request({
+      hostname: 'api.x.ai',
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${XAI_API_KEY}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, res => {
+      let b = '';
+      res.on('data', c => { b += c; });
+      res.on('end', () => {
+        if (res.statusCode >= 400) {
+          console.error('xAI website summary error', res.statusCode, b);
+          return resolve('');
+        }
+        try {
+          const json = JSON.parse(b || '{}');
+          const content = json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
+          const text = Array.isArray(content)
+            ? content.map(part => (typeof part === 'string' ? part : part && part.text) || '').join(' ')
+            : String(content || '');
+          resolve(clipWebsiteSummary(text));
+        } catch (err) {
+          console.error('xAI website summary parse error', err.message || err);
+          resolve('');
+        }
+      });
+    });
+    req.setTimeout(XAI_WEBSITE_TIMEOUT_MS, () => {
+      console.error('xAI website summary timed out');
+      req.destroy();
+      resolve('');
+    });
+    req.on('error', err => {
+      console.error('xAI website summary request failed', err.message || err);
+      resolve('');
+    });
+    req.write(payload);
+    req.end();
+  });
+}
+function buildCustomerInstructions(customer) {
+  const base = String((customer && customer.prompt) || DEFAULT_PROMPT);
+  const parts = [base];
+  const summary = String((customer && customer.website_summary) || '').trim();
+  if (summary) {
+    parts.push(`Business knowledge (from the business website; use it to answer questions, and if something isn't covered, offer to take a message): ${summary}`);
+  }
+  return parts.join('\n\n');
+}
+async function collectWebsiteText(website) {
+  const homepage = await fetchWebsitePage(website);
+  const pages = [{ url: homepage.url, text: htmlToText(homepage.html) }];
+  const extraUrls = pickInternalWebsitePages(homepage.html, homepage.url);
+  const extras = await Promise.all(extraUrls.map(async url => {
+    try {
+      const page = await fetchWebsitePage(url);
+      return { url: page.url, text: htmlToText(page.html) };
+    } catch (err) {
+      console.error('Website extra page fetch failed', url, err.message || err);
+      return null;
+    }
+  }));
+  for (const extra of extras) {
+    if (extra && extra.text) pages.push(extra);
+  }
+  return pages
+    .map(page => `Page: ${page.url}\n${page.text}`)
+    .join('\n\n')
+    .slice(0, WEBSITE_TEXT_MAX_CHARS)
+    .trim();
+}
+async function refreshCustomerWebsiteKnowledge(number) {
+  const canonical = canonicalCustomerNumber(number);
+  if (!canonical) return { ok: false, error: WEBSITE_FETCH_ERROR };
+  const customer = (await loadCustomer(canonical)) || {};
+  const website = String(customer.website || '').trim();
+  if (!website) {
+    await updateCustomer(canonical, current => {
+      current.website_summary = '';
+      current.website_fetched_at = '';
+      if (!current.calls) current.calls = [];
+      return current;
+    });
+    return { ok: true, cleared: true };
+  }
+  try {
+    const pageText = await collectWebsiteText(website);
+    if (!pageText) throw new Error('website text empty');
+    const summary = await summarizeWebsiteText(pageText, {
+      businessName: customer.business_name || '',
+      website
+    });
+    if (!summary) throw new Error('website summary empty');
+    let applied = false;
+    await updateCustomer(canonical, current => {
+      if (String(current.website || '').trim() !== website) return current;
+      current.website_summary = summary;
+      current.website_fetched_at = new Date().toISOString();
+      if (!current.calls) current.calls = [];
+      applied = true;
+      return current;
+    });
+    if (!applied) return { ok: false, error: WEBSITE_FETCH_ERROR, stale: true };
+    console.log('Updated website knowledge for', canonical);
+    return { ok: true, summary };
+  } catch (err) {
+    console.error('Website knowledge refresh failed', canonical, err.message || err);
+    return { ok: false, error: WEBSITE_FETCH_ERROR };
+  }
+}
+function queueWebsiteRefresh(number) {
+  const canonical = canonicalCustomerNumber(number);
+  if (!canonical) return Promise.resolve({ ok: false, error: WEBSITE_FETCH_ERROR });
+  const job = refreshCustomerWebsiteKnowledge(canonical)
+    .catch(err => {
+      console.error('Website knowledge refresh failed', canonical, err.message || err);
+      return { ok: false, error: WEBSITE_FETCH_ERROR };
+    })
+    .then(result => {
+      WEBSITE_REFRESH_RESULTS.set(canonical, result);
+      return result;
+    })
+    .finally(() => {
+      if (WEBSITE_REFRESH_JOBS.get(canonical) === job) WEBSITE_REFRESH_JOBS.delete(canonical);
+    });
+  WEBSITE_REFRESH_JOBS.set(canonical, job);
+  return job;
+}
+function websiteNoticeHtml(searchParams) {
+  const error = searchParams && searchParams.get('website_error');
+  const invalid = searchParams && searchParams.get('website_invalid');
+  const saved = searchParams && searchParams.get('website_saved');
+  if (invalid) return `<p style="color:#b91c1c;">${escapeHtml(WEBSITE_INVALID_ERROR)}</p>`;
+  if (error) return `<p style="color:#b91c1c;">${escapeHtml(WEBSITE_FETCH_ERROR)}</p>`;
+  if (saved) return `<p style="color:#065f46;">Website knowledge updated. The AI will use it on the next call.</p>`;
+  return '';
+}
+function summaryEmailNoticeHtml(searchParams) {
+  if (searchParams && searchParams.get('email_invalid')) {
+    return `<p style="color:#b91c1c;">${escapeHtml(SUMMARY_EMAIL_INVALID_ERROR)}</p>`;
+  }
+  return '';
+}
+function websiteKnowledgeHtml(customer) {
+  const summary = String((customer && customer.website_summary) || '').trim();
+  const fetched = String((customer && customer.website_fetched_at) || '').trim();
+  if (!summary) return '';
+  return `<p style="color:#4b5563;font-size:0.9rem;">Last read from the website${fetched ? ` on ${escapeHtml(fetched)}` : ''}.</p>
+    <details><summary>Business knowledge used by the AI</summary><div style="white-space:pre-wrap;margin-top:8px;">${escapeHtml(summary)}</div></details>`;
+}
+async function applyWebsiteField(customer, rawWebsite) {
+  const normalized = normalizeWebsiteUrl(rawWebsite);
+  if (!normalized.ok) return { ok: false, error: 'invalid', customer };
+  const previous = String(customer.website || '').trim();
+  customer.website = normalized.url;
+  if (!normalized.url) {
+    customer.website_summary = '';
+    customer.website_fetched_at = '';
+    return { ok: true, refresh: false, customer };
+  }
+  const changed = previous !== normalized.url;
+  const missingSummary = !String(customer.website_summary || '').trim();
+  return { ok: true, refresh: changed || missingSummary, customer };
 }
 
 function sendSms(to, body, from) {
@@ -1287,6 +1831,7 @@ async function savePortalCall(number, summary, extra = {}) {
   const timeIso = Number.isNaN(started.getTime()) ? new Date().toISOString() : started.toISOString();
   const time = extra.time || new Date(timeIso).toLocaleString();
   const transcript = extra.transcript != null ? stripCallTokens(extra.transcript) : '';
+  let savedCall = null;
   await updateCustomer(number, customer => {
     if (!customer.calls) customer.calls = [];
     const latest = customer.calls[0];
@@ -1298,15 +1843,21 @@ async function savePortalCall(number, summary, extra = {}) {
       latest.time = time;
       latest.timeIso = timeIso;
       if (!latest.id) latest.id = callStableId(latest);
+      savedCall = latest;
       console.log('Filled summary onto existing recording entry for', number);
     } else {
-      customer.calls.unshift({ id: newCallId(), time, timeIso, summary, transcript, recording: '' });
+      savedCall = { id: newCallId(), time, timeIso, summary, transcript, recording: '' };
+      customer.calls.unshift(savedCall);
     }
+    if (extra.caller) savedCall.caller = extra.caller;
+    if (extra.transferred) savedCall.transferred = true;
+    if (extra.summaryEmailPending) savedCall.summaryEmailStatus = savedCall.summaryEmailStatus || 'pending';
     if (customer.calls.length > 100) customer.calls.length = 100;
     return customer;
   });
   console.log('Saved call entry for', number, 'at', timeIso);
   scheduleRecordingLookup(number);
+  return savedCall;
 }
 async function lookupAndAttachRecordings(number) {
   number = canonicalCustomerNumber(number);
@@ -1337,7 +1888,8 @@ async function lookupAndAttachRecordings(number) {
         number,
         recordingSid: rec.sid,
         callSid: call.sid,
-        callStartMs: startMs
+        callStartMs: startMs,
+        caller: extractE164(call.from) || call.from || ''
       });
       if (attached.attached) {
         console.log('Attached recording', rec.sid, 'call', call.sid, 'to', number, attached.created ? '(new entry)' : '(matched entry)');
@@ -1394,11 +1946,11 @@ function streamTwilioRecording(recordingSid, clientRes, redirectsLeft = 3, media
   req.end();
 }
 
-async function attachRecordingForNumber({ number, recordingSid, callSid, callStartMs }) {
+async function attachRecordingForNumber({ number, recordingSid, callSid, callStartMs, caller }) {
   number = canonicalCustomerNumber(number);
   const all = await loadCustomers();
   if (recordingAlreadyAttached(all, recordingSid)) return { attached: false, reason: 'duplicate' };
-  return withCustomerLock(number, async () => {
+  const result = await withCustomerLock(number, async () => {
     const latestAll = await loadCustomers();
     if (recordingAlreadyAttached(latestAll, recordingSid)) return { attached: false, reason: 'duplicate' };
     const fresh = (await loadCustomer(number)) || latestAll[number] || { calls: [] };
@@ -1406,13 +1958,283 @@ async function attachRecordingForNumber({ number, recordingSid, callSid, callSta
       ...fresh,
       calls: Array.isArray(fresh.calls) ? fresh.calls.slice() : []
     };
-    const result = attachRecordingToData(latestAll, { number, recordingSid, callSid, callStartMs });
-    if (result.attached) {
+    const attached = attachRecordingToData(latestAll, { number, recordingSid, callSid, callStartMs });
+    if (attached.attached) {
+      const call = latestAll[number].calls[attached.index];
+      if (call && caller && !call.caller) call.caller = caller;
       await saveCustomer(number, latestAll[number]);
       await deleteCustomerAliases(number);
     }
-    return result;
+    return attached;
   });
+  if (result && result.attached) {
+    flushPendingSummaryEmails(number).catch(err => console.error('Summary email flush failed', number, err.message || err));
+  }
+  return result;
+}
+
+let brevoFetchImpl = (...args) => fetch(...args);
+let recordingDownloadOverride = null;
+
+function setBrevoFetchForTests(fn) {
+  brevoFetchImpl = fn || ((...args) => fetch(...args));
+}
+function setRecordingDownloadForTests(fn) {
+  recordingDownloadOverride = fn || null;
+}
+function clearSummaryEmailTimersForTests() {
+  for (const timer of SUMMARY_EMAIL_TIMERS.values()) clearTimeout(timer);
+  SUMMARY_EMAIL_TIMERS.clear();
+}
+function brevoApiKey() {
+  return String(process.env.BREVO_API_KEY || '').trim();
+}
+function emailFromAddress() {
+  return String(process.env.EMAIL_FROM || DEFAULT_EMAIL_FROM).trim() || DEFAULT_EMAIL_FROM;
+}
+function emailFromName() {
+  return String(process.env.EMAIL_FROM_NAME || DEFAULT_EMAIL_FROM_NAME).trim() || DEFAULT_EMAIL_FROM_NAME;
+}
+function portalCallsUrl() {
+  const base = String(process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || DEFAULT_PORTAL_BASE_URL).replace(/\/$/, '');
+  return `${base}/portal`;
+}
+function formatCallEmailTime(timeIso, customer) {
+  const date = new Date(timeIso || Date.now());
+  const safeDate = Number.isNaN(date.getTime()) ? new Date() : date;
+  const tz = customer && (customer.timezone || customer.time_zone || customer.timeZone);
+  if (tz) {
+    try {
+      return `${safeDate.toLocaleString('en-US', { timeZone: String(tz) })} (${tz})`;
+    } catch (err) {
+      console.error('Invalid customer timezone', tz, err.message || err);
+    }
+  }
+  return `${safeDate.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, '')} UTC`;
+}
+function extractCallerNumber(event) {
+  const data = (event && event.data) || {};
+  let from = data.from || data.caller || data.from_number || data.caller_number || '';
+  if (!from && Array.isArray(data.sip_headers)) {
+    const header = data.sip_headers.find(h => String(h.name || '').toLowerCase() === 'from');
+    if (header) from = header.value || '';
+  }
+  const match = String(from || '').match(/\+\d{8,15}/);
+  return canonicalCustomerNumber(match ? match[0] : from) || String(from || '').trim();
+}
+function buildCallSummaryEmail({ customer, call, attachmentIncluded }) {
+  const businessName = (customer && customer.business_name) || 'CDS Call Services';
+  const caller = (call && call.caller) || 'unknown caller';
+  const summary = String((call && call.summary) || '').trim();
+  const transcript = String((call && call.transcript) || '').trim();
+  const smsStyle = formatSmsBody(businessName, summary.replace(/^Ended early:\s*/, ''), /^Ended early:/.test(summary));
+  const portal = portalCallsUrl();
+  let recordingLine = `The recording was not ready yet. You can check your calls page for it: ${portal}`;
+  if (attachmentIncluded) recordingLine = 'The call recording is attached as an MP3.';
+  else if (call && call.recordingSid) recordingLine = `The recording is available on your calls page: ${portal}`;
+  const text = [
+    `Caller: ${caller}`,
+    `Time: ${formatCallEmailTime(call && (call.timeIso || call.time), customer)}`,
+    `Business: ${businessName}`,
+    '',
+    'Summary:',
+    summary || smsStyle,
+    transcript && transcript !== summary ? `\nCall details:\n${transcript}` : '',
+    '',
+    recordingLine
+  ].filter(part => part !== '').join('\n');
+  const html = `<p><strong>Caller:</strong> ${escapeHtml(caller)}</p>
+    <p><strong>Time:</strong> ${escapeHtml(formatCallEmailTime(call && (call.timeIso || call.time), customer))}</p>
+    <p><strong>Business:</strong> ${escapeHtml(businessName)}</p>
+    <p><strong>Summary:</strong><br>${escapeHtml(summary || smsStyle).replace(/\n/g, '<br>')}</p>
+    ${transcript && transcript !== summary ? `<p><strong>Call details:</strong><br>${escapeHtml(transcript).replace(/\n/g, '<br>')}</p>` : ''}
+    <p>${escapeHtml(recordingLine).replace(portal, `<a href="${escapeHtml(portal)}">${escapeHtml(portal)}</a>`)}</p>`;
+  return {
+    subject: `New call from ${caller} - ${businessName}`,
+    text,
+    html
+  };
+}
+function downloadTwilioRecordingMp3(recordingSid, redirectsLeft = 3, mediaUrl) {
+  if (recordingDownloadOverride) return Promise.resolve(recordingDownloadOverride(recordingSid));
+  return new Promise((resolve, reject) => {
+    if (!recordingSid || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) {
+      return resolve(null);
+    }
+    const url = mediaUrl
+      ? new URL(mediaUrl)
+      : new URL(`https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings/${recordingSid}.mp3`);
+    const headers = url.hostname === 'api.twilio.com' ? { Authorization: twilioAuthHeader() } : {};
+    const client = url.protocol === 'http:' ? http : https;
+    const req = client.request({ hostname: url.hostname, path: url.pathname + url.search, method: 'GET', headers }, twilioRes => {
+      if ([301, 302, 303, 307, 308].includes(twilioRes.statusCode) && twilioRes.headers.location && redirectsLeft > 0) {
+        twilioRes.resume();
+        const next = new URL(twilioRes.headers.location, url).toString();
+        return resolve(downloadTwilioRecordingMp3(recordingSid, redirectsLeft - 1, next));
+      }
+      if (twilioRes.statusCode !== 200) {
+        twilioRes.resume();
+        console.error('Twilio recording download failed', recordingSid, twilioRes.statusCode);
+        return resolve(null);
+      }
+      const chunks = [];
+      let size = 0;
+      let tooLarge = false;
+      twilioRes.on('data', chunk => {
+        size += chunk.length;
+        if (size > SUMMARY_EMAIL_MAX_ATTACHMENT_BYTES) {
+          tooLarge = true;
+          twilioRes.resume();
+          return;
+        }
+        if (!tooLarge) chunks.push(chunk);
+      });
+      twilioRes.on('end', () => {
+        if (tooLarge) return resolve({ tooLarge: true, buffer: null });
+        resolve({ tooLarge: false, buffer: Buffer.concat(chunks) });
+      });
+    });
+    req.on('error', err => {
+      console.error('Twilio recording download error', recordingSid, err.message || err);
+      resolve(null);
+    });
+    req.end();
+  });
+}
+async function sendBrevoEmail({ to, subject, text, html, attachment }) {
+  const key = brevoApiKey();
+  if (!key) {
+    console.log('Summary email skipped; BREVO_API_KEY missing');
+    return { sent: false, reason: 'missing-key' };
+  }
+  const payload = {
+    sender: { name: emailFromName(), email: emailFromAddress() },
+    to: [{ email: to }],
+    subject,
+    textContent: text,
+    htmlContent: html
+  };
+  if (attachment && attachment.content && attachment.name) payload.attachment = [attachment];
+  const res = await brevoFetchImpl('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'api-key': key,
+      'content-type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+  const body = typeof res.text === 'function' ? await res.text() : '';
+  if (!res.ok && !(res.status >= 200 && res.status < 300)) {
+    throw new Error(`Brevo send failed (${res.status}) ${body}`);
+  }
+  return { sent: true };
+}
+function summaryEmailTimerKey(number, callId) {
+  return `${canonicalCustomerNumber(number) || number}:${callId || ''}`;
+}
+function scheduleSummaryEmailFallback(number, callId) {
+  const key = summaryEmailTimerKey(number, callId);
+  if (SUMMARY_EMAIL_TIMERS.has(key)) return;
+  const timer = setTimeout(() => {
+    SUMMARY_EMAIL_TIMERS.delete(key);
+    sendPendingCallSummaryEmail(number, callId, { allowWithoutRecording: true })
+      .catch(err => console.error('Summary email fallback failed', number, err.message || err));
+  }, SUMMARY_EMAIL_FALLBACK_MS);
+  SUMMARY_EMAIL_TIMERS.set(key, timer);
+}
+async function sendPendingCallSummaryEmail(number, callId, { allowWithoutRecording = false } = {}) {
+  number = canonicalCustomerNumber(number);
+  if (!number || !callId) return { sent: false, reason: 'missing-call' };
+  const customer = (await loadCustomer(number)) || {};
+  const calls = Array.isArray(customer.calls) ? customer.calls : [];
+  const call = calls.find(entry => callStableId(entry) === callId || (entry && entry.id && String(entry.id) === String(callId)));
+  if (!call) return { sent: false, reason: 'missing-call' };
+  if (call.summaryEmailStatus === 'sent' || call.summaryEmailStatus === 'skipped') {
+    return { sent: false, reason: call.summaryEmailStatus };
+  }
+  const to = customerSummaryEmail(customer);
+  if (!to) {
+    await updateCustomer(number, current => {
+      const match = (current.calls || []).find(entry => callStableId(entry) === callId || (entry && entry.id && String(entry.id) === String(callId)));
+      if (match) match.summaryEmailStatus = 'skipped';
+      return current;
+    });
+    return { sent: false, reason: 'no-email' };
+  }
+  if (!brevoApiKey()) {
+    console.log('Summary email skipped; BREVO_API_KEY missing');
+    return { sent: false, reason: 'missing-key' };
+  }
+  const hasSummary = call.summary && call.summary !== '(no summary)';
+  const hasRecording = Boolean(recordingSidFromCall(call));
+  if (!hasSummary && !(call.transferred && hasRecording)) {
+    return { sent: false, reason: 'waiting-for-summary' };
+  }
+  if (!hasRecording && !allowWithoutRecording) {
+    return { sent: false, reason: 'waiting-for-recording' };
+  }
+  let attachment = null;
+  let attachmentIncluded = false;
+  const recordingSid = recordingSidFromCall(call);
+  if (recordingSid) {
+    try {
+      const downloaded = await downloadTwilioRecordingMp3(recordingSid);
+      if (downloaded && downloaded.buffer && downloaded.buffer.length && downloaded.buffer.length <= SUMMARY_EMAIL_MAX_ATTACHMENT_BYTES) {
+        attachment = {
+          name: `call-recording-${recordingSid}.mp3`,
+          content: downloaded.buffer.toString('base64')
+        };
+        attachmentIncluded = true;
+      }
+    } catch (err) {
+      console.error('Summary email recording download failed', recordingSid, err.message || err);
+    }
+  }
+  const message = buildCallSummaryEmail({ customer, call, attachmentIncluded });
+  try {
+    await sendBrevoEmail({
+      to,
+      subject: message.subject,
+      text: message.text,
+      html: message.html,
+      attachment
+    });
+    await updateCustomer(number, current => {
+      const match = (current.calls || []).find(entry => callStableId(entry) === callId || (entry && entry.id && String(entry.id) === String(callId)));
+      if (match) match.summaryEmailStatus = 'sent';
+      return current;
+    });
+    const timerKey = summaryEmailTimerKey(number, callId);
+    if (SUMMARY_EMAIL_TIMERS.has(timerKey)) {
+      clearTimeout(SUMMARY_EMAIL_TIMERS.get(timerKey));
+      SUMMARY_EMAIL_TIMERS.delete(timerKey);
+    }
+    console.log('Sent call summary email', { number, callId, to, attached: attachmentIncluded });
+    return { sent: true, attached: attachmentIncluded };
+  } catch (err) {
+    console.error('Summary email send failed', number, err.message || err);
+    return { sent: false, reason: 'send-failed' };
+  }
+}
+async function queueCallSummaryEmail(number, call) {
+  try {
+    if (!call) return;
+    const callId = callStableId(call) || call.id;
+    if (!callId) return;
+    scheduleSummaryEmailFallback(number, callId);
+    await sendPendingCallSummaryEmail(number, callId, { allowWithoutRecording: false });
+  } catch (err) {
+    console.error('Summary email queue failed', number, err.message || err);
+  }
+}
+async function flushPendingSummaryEmails(number) {
+  const customer = (await loadCustomer(number)) || {};
+  for (const call of Array.isArray(customer.calls) ? customer.calls : []) {
+    if (call && call.summaryEmailStatus === 'pending') {
+      await sendPendingCallSummaryEmail(number, callStableId(call) || call.id, { allowWithoutRecording: false });
+    }
+  }
 }
 
 function layout(title, content, email, user) {
@@ -1455,6 +2277,7 @@ function layout(title, content, email, user) {
       .btn-call:hover{filter:brightness(0.92);}
       .btn-play{background:#1f3a68;}
       .status{display:inline-block;padding:4px 10px;border-radius:20px;font-size:0.8rem;background:#d1fae5;color:#065f46;}
+      .hint{color:#4b5563;font-size:0.9rem;margin:-8px 0 16px;}
       details{margin-top:8px;}
       details summary{cursor:pointer;color:#0A1628;font-weight:600;}
     </style></head><body>
@@ -1661,21 +2484,45 @@ const server = http.createServer(async (req, res) => {
 
   if (path === '/set-prompt' && req.method === 'POST') {
     const body = await parseBody(req);
-    const { number, prompt, summary_mobile, summary_email, transfer_number, email, password, business_name } = body;
+    const { number, prompt, summary_mobile, summary_email, transfer_number, email, password, business_name, website, business_email } = body;
     if (!number) { res.writeHead(400); return res.end('missing number'); }
     const canonical = canonicalCustomerNumber(number);
     if (!canonical) { res.writeHead(400); return res.end('missing number'); }
+    const hasWebsite = Object.prototype.hasOwnProperty.call(body, 'website');
+    const hasSummaryEmail = Object.prototype.hasOwnProperty.call(body, 'summary_email');
+    const hasBusinessEmailAlias = Object.prototype.hasOwnProperty.call(body, 'business_email');
+    let normalizedWebsite = '';
+    if (hasWebsite) {
+      const websiteResult = normalizeWebsiteUrl(website);
+      if (!websiteResult.ok) { res.writeHead(400); return res.end('invalid website'); }
+      normalizedWebsite = websiteResult.url;
+    }
+    let normalizedSummaryEmail = '';
+    if (hasSummaryEmail || hasBusinessEmailAlias) {
+      normalizedSummaryEmail = normalizeSummaryEmail(hasSummaryEmail ? summary_email : business_email);
+      if (normalizedSummaryEmail == null) { res.writeHead(400); return res.end('invalid summary email'); }
+    }
+    let shouldRefreshWebsite = false;
     try {
       await updateCustomer(canonical, existing => {
         const next = {
           ...existing,
           prompt: prompt || DEFAULT_PROMPT,
           summary_mobile: canonicalCustomerNumber(summary_mobile) || summary_mobile || DEFAULT_SUMMARY_MOBILE,
-          summary_email: summary_email || '',
+          summary_email: (hasSummaryEmail || hasBusinessEmailAlias) ? normalizedSummaryEmail : (existing.summary_email || existing.business_email || ''),
           transfer_number: canonicalCustomerNumber(transfer_number) || transfer_number || TRANSFER_NUMBER,
           business_name: business_name || '',
           calls: existing.calls || []
         };
+        if (hasWebsite) {
+          next.website = normalizedWebsite;
+          if (!normalizedWebsite) {
+            next.website_summary = '';
+            next.website_fetched_at = '';
+          } else {
+            shouldRefreshWebsite = true;
+          }
+        }
         if (email && password) {
           next.login = {
             email: normalizeEmail(email),
@@ -1692,6 +2539,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(500, { 'Content-Type': 'text/plain' });
       return res.end('save failed');
     }
+    if (shouldRefreshWebsite) queueWebsiteRefresh(canonical);
     res.writeHead(200); return res.end('ok');
   }
 
@@ -1715,8 +2563,9 @@ const server = http.createServer(async (req, res) => {
       }
       const match = (calledNumber || '').match(/\+\d+/);
       const cleanNumber = canonicalCustomerNumber(match ? match[0] : calledNumber);
+      const callerNumber = extractCallerNumber(event);
       const customer = (await loadCustomer(cleanNumber)) || {};
-      const prompt = customer.prompt || DEFAULT_PROMPT;
+      const prompt = buildCustomerInstructions(customer);
       const summaryMobile = normalizePhoneNumber(customer.summary_mobile) || customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
       const transferTo = normalizePhoneNumber(customer.transfer_number) || customer.transfer_number || TRANSFER_NUMBER;
       const businessName = customer.business_name || '';
@@ -1730,7 +2579,8 @@ const server = http.createServer(async (req, res) => {
         callerByItem: {},
         sawCallerEvents: false,
         handled: false,
-        transferred: false
+        transferred: false,
+        callerNumber
       };
       async function completeCall({ endedEarly }) {
         if (callState.handled) return;
@@ -1741,7 +2591,16 @@ const server = http.createServer(async (req, res) => {
         try {
           if (endedEarly && !callerText) {
             console.log('Call ended with no caller speech', callId, cleanNumber);
-            await savePortalCall(cleanNumber, MISSED_CALL_SUMMARY, { transcript: fullTranscript, timeIso });
+            const missed = await savePortalCall(cleanNumber, MISSED_CALL_SUMMARY, {
+              transcript: fullTranscript,
+              timeIso,
+              caller: callState.callerNumber,
+              transferred: callState.transferred,
+              summaryEmailPending: callState.transferred
+            });
+            if (callState.transferred) {
+              queueCallSummaryEmail(cleanNumber, missed).catch(err => console.error('Summary email failed', err.message || err));
+            }
             return;
           }
           let shortSummary = '';
@@ -1755,7 +2614,14 @@ const server = http.createServer(async (req, res) => {
           const smsBody = formatSmsBody(businessName, shortSummary, endedEarly);
           console.log('Sending short summary SMS', { callId, number: cleanNumber, endedEarly: !!endedEarly, chars: smsBody.length });
           sendSms(summaryMobile, smsBody, cleanNumber);
-          await savePortalCall(cleanNumber, portalSummary, { transcript: fullTranscript, timeIso });
+          const saved = await savePortalCall(cleanNumber, portalSummary, {
+            transcript: fullTranscript,
+            timeIso,
+            caller: callState.callerNumber,
+            transferred: callState.transferred,
+            summaryEmailPending: true
+          });
+          queueCallSummaryEmail(cleanNumber, saved).catch(err => console.error('Summary email failed', err.message || err));
         } finally {
           ACTIVE_CALLS.delete(callId);
         }
@@ -1819,7 +2685,8 @@ const server = http.createServer(async (req, res) => {
             number,
             recordingSid: body.RecordingSid,
             callSid: body.CallSid,
-            callStartMs
+            callStartMs,
+            caller: extractE164(call.from) || call.from || ''
           });
           if (result.attached) {
             console.log('Attached recording', body.RecordingSid, 'to', number, result.created ? '(new entry)' : '(matched entry)');
@@ -1927,10 +2794,14 @@ const server = http.createServer(async (req, res) => {
   if (path === '/settings' && req.method === 'GET') {
     const num = canonicalCustomerNumber(user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || ''));
     const c = (findCustomerEntry(data, num) || {}).data || {};
-    const content = `<h1>Settings</h1><div class="card"><form method="POST" action="/settings">
+    const summaryEmailValue = customerSummaryEmail(c);
+    const summaryEmailHint = summaryEmailPlaceholder(c, user.role === 'admin' ? session.email : '');
+    const content = `<h1>Settings</h1><div class="card">${summaryEmailNoticeHtml(url.searchParams)}<form method="POST" action="/settings">
       <label>Phone number</label><input name="number" value="${escapeHtml(num)}" ${user.role!=='admin'?'readonly':''}>
-      <label>Summary SMS mobile</label><input name="summary_mobile" value="${c.summary_mobile||''}">
-      <label>Transfer number</label><input name="transfer_number" value="${c.transfer_number||''}">
+      <label>Summary SMS mobile</label><input name="summary_mobile" value="${escapeHtml(c.summary_mobile||'')}">
+      <label>Transfer number</label><input name="transfer_number" value="${escapeHtml(c.transfer_number||'')}">
+      <label>Email for call summaries</label><input name="summary_email" type="email" value="${escapeHtml(summaryEmailValue)}" placeholder="${escapeHtml(summaryEmailValue ? '' : summaryEmailHint)}">
+      <p class="hint">Optional. After each handled call, the summary is emailed here. Leave blank to skip email. This is separate from the login email.</p>
       <button>Save settings</button></form></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Settings', content, session.email, user));
@@ -1941,28 +2812,37 @@ const server = http.createServer(async (req, res) => {
     const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
     raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
     const num = canonicalCustomerNumber(body.number);
+    let emailInvalid = false;
     if (num) {
       if (user.role !== 'admin' && !numbersMatch(user.number, num)) {
         res.writeHead(403); return res.end('Forbidden');
       }
+      const hasSummaryEmail = Object.prototype.hasOwnProperty.call(body, 'summary_email');
+      const normalizedSummaryEmail = hasSummaryEmail ? normalizeSummaryEmail(body.summary_email) : '';
+      if (hasSummaryEmail && normalizedSummaryEmail == null) emailInvalid = true;
       await updateCustomer(num, customer => {
         customer.summary_mobile = canonicalCustomerNumber(body.summary_mobile) || body.summary_mobile || '';
         customer.transfer_number = canonicalCustomerNumber(body.transfer_number) || body.transfer_number || '';
+        if (hasSummaryEmail && normalizedSummaryEmail != null) customer.summary_email = normalizedSummaryEmail;
         if (!customer.calls) customer.calls = [];
         return customer;
       });
     }
-    res.writeHead(302, {Location:'/settings'});
+    res.writeHead(302, {Location: emailInvalid ? '/settings?email_invalid=1' : '/settings'});
     return res.end();
   }
 
   if (path === '/profile' && req.method === 'GET') {
     const num = canonicalCustomerNumber(user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || ''));
     const c = (findCustomerEntry(data, num) || {}).data || {};
-    const content = `<h1>Business profile</h1><div class="card"><form method="POST" action="/profile">
-      <label>Business name</label><input name="business_name" value="${c.business_name||''}">
-      <label>Greeting / Instructions for AI</label><textarea name="prompt" rows="8">${c.prompt||DEFAULT_PROMPT}</textarea>
-      <button>Save profile</button></form></div>`;
+    const content = `<h1>Business profile</h1><div class="card">${websiteNoticeHtml(url.searchParams)}<form method="POST" action="/profile">
+      <label>Business name</label><input name="business_name" value="${escapeHtml(c.business_name||'')}">
+      <label>Website</label><input name="website" value="${escapeHtml(c.website||'')}" placeholder="https://example.com">
+      <p class="hint">The AI reads this website to learn about the business.</p>
+      <label>Greeting / Instructions for AI</label><textarea name="prompt" rows="8">${escapeHtml(c.prompt||DEFAULT_PROMPT)}</textarea>
+      <button>Save profile</button></form>
+      ${c.website ? `<form method="POST" action="/refresh-website" style="margin-top:16px;"><button type="submit">Refresh from website</button></form>` : ''}
+      ${websiteKnowledgeHtml(c)}</div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Profile', content, session.email, user));
   }
@@ -1970,15 +2850,55 @@ const server = http.createServer(async (req, res) => {
   if (path === '/profile' && req.method === 'POST') {
     const body = parseForm(await readRawBody(req));
     const num = canonicalCustomerNumber(user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0]));
+    let redirect = '/profile';
     if (num) {
-      await updateCustomer(num, customer => {
+      const hasWebsite = Object.prototype.hasOwnProperty.call(body, 'website');
+      let shouldRefresh = false;
+      let websiteInvalid = false;
+      await updateCustomer(num, async customer => {
         customer.business_name = body.business_name || '';
         customer.prompt = body.prompt || DEFAULT_PROMPT;
+        if (hasWebsite) {
+          const applied = await applyWebsiteField(customer, body.website);
+          if (!applied.ok) websiteInvalid = true;
+          else shouldRefresh = applied.refresh;
+        }
         if (!customer.calls) customer.calls = [];
         return customer;
       });
+      if (websiteInvalid) redirect = '/profile?website_invalid=1';
+      else if (shouldRefresh) {
+        const refreshed = await refreshCustomerWebsiteKnowledge(num);
+        redirect = refreshed.ok ? '/profile?website_saved=1' : '/profile?website_error=1';
+      }
     }
-    res.writeHead(302, {Location:'/profile'});
+    res.writeHead(302, {Location: redirect});
+    return res.end();
+  }
+
+  if (path === '/refresh-website' && req.method === 'POST') {
+    const body = parseForm(await readRawBody(req));
+    let num = '';
+    let redirectBase = '/profile';
+    if (user.role === 'admin' && body.number) {
+      num = canonicalCustomerNumber(body.number);
+      redirectBase = `/view?number=${encodeURIComponent(num)}#profile`;
+    } else {
+      num = canonicalCustomerNumber(user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0]));
+    }
+    if (!num) {
+      res.writeHead(302, { Location: redirectBase });
+      return res.end();
+    }
+    if (user.role !== 'admin' && !numbersMatch(user.number, num)) {
+      res.writeHead(403); return res.end('Forbidden');
+    }
+    const refreshed = await refreshCustomerWebsiteKnowledge(num);
+    const suffix = refreshed.ok ? 'website_saved=1' : 'website_error=1';
+    const hashIndex = redirectBase.indexOf('#');
+    const pathAndQuery = hashIndex >= 0 ? redirectBase.slice(0, hashIndex) : redirectBase;
+    const hash = hashIndex >= 0 ? redirectBase.slice(hashIndex) : '';
+    res.writeHead(302, { Location: `${pathAndQuery}${pathAndQuery.includes('?') ? '&' : '?'}${suffix}${hash}` });
     return res.end();
   }
 
@@ -2063,21 +2983,32 @@ const server = http.createServer(async (req, res) => {
     }).join('');
     const content = `<h1>${escapeHtml(c.business_name || num)}</h1><p><a href="/customers">&larr; Back to customers</a></p>
       <div class="card"><h2>Calls</h2><table class="calls-table"><thead><tr><th>Time</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${calls||'<tr><td colspan="3">No calls</td></tr>'}</tbody></table></div>
-      <div class="card"><h2>Settings</h2>
+      <div class="card" id="settings"><h2>Settings</h2>
+        ${summaryEmailNoticeHtml(url.searchParams)}
         <form method="POST" action="/view-settings">
           <input type="hidden" name="number" value="${escapeHtml(num)}">
           <label>Summary mobile</label><input name="summary_mobile" value="${escapeHtml(c.summary_mobile||'')}">
           <label>Transfer number</label><input name="transfer_number" value="${escapeHtml(c.transfer_number||'')}">
+          <label>Email for call summaries</label><input name="summary_email" type="email" value="${escapeHtml(customerSummaryEmail(c))}" placeholder="${escapeHtml(customerSummaryEmail(c) ? '' : summaryEmailPlaceholder(c, ''))}">
+          <p class="hint">Optional. After each handled call, the summary is emailed here. Leave blank to skip email. This is separate from the login email.</p>
           <button>Save settings</button>
         </form>
       </div>
-      <div class="card"><h2>Profile</h2>
+      <div class="card" id="profile"><h2>Profile</h2>
+        ${websiteNoticeHtml(url.searchParams)}
         <form method="POST" action="/view-profile">
           <input type="hidden" name="number" value="${escapeHtml(num)}">
           <label>Business name</label><input name="business_name" value="${escapeHtml(c.business_name||'')}">
+          <label>Website</label><input name="website" value="${escapeHtml(c.website||'')}" placeholder="https://example.com">
+          <p class="hint">The AI reads this website to learn about the business.</p>
           <label>AI Prompt / Greeting</label><textarea name="prompt" rows="6">${escapeHtml(c.prompt||'')}</textarea>
           <button>Save profile</button>
         </form>
+        ${c.website ? `<form method="POST" action="/refresh-website" style="margin-top:16px;">
+          <input type="hidden" name="number" value="${escapeHtml(num)}">
+          <button type="submit">Refresh from website</button>
+        </form>` : ''}
+        ${websiteKnowledgeHtml(c)}
       </div>
       <div class="card">
         <form method="POST" action="/delete-customer" onsubmit="return confirm('Delete this customer and all of its calls? This cannot be undone.');">
@@ -2093,15 +3024,20 @@ const server = http.createServer(async (req, res) => {
     if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const body = parseForm(await readRawBody(req));
     const num = canonicalCustomerNumber(body.number);
+    let emailInvalid = false;
     if (num) {
+      const hasSummaryEmail = Object.prototype.hasOwnProperty.call(body, 'summary_email');
+      const normalizedSummaryEmail = hasSummaryEmail ? normalizeSummaryEmail(body.summary_email) : '';
+      if (hasSummaryEmail && normalizedSummaryEmail == null) emailInvalid = true;
       await updateCustomer(num, customer => {
         customer.summary_mobile = canonicalCustomerNumber(body.summary_mobile) || body.summary_mobile || '';
         customer.transfer_number = canonicalCustomerNumber(body.transfer_number) || body.transfer_number || '';
+        if (hasSummaryEmail && normalizedSummaryEmail != null) customer.summary_email = normalizedSummaryEmail;
         if (!customer.calls) customer.calls = [];
         return customer;
       });
     }
-    res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
+    res.writeHead(302, { Location: `/view?number=${encodeURIComponent(num)}${emailInvalid ? '&email_invalid=1' : ''}#settings` });
     return res.end();
   }
 
@@ -2109,15 +3045,30 @@ const server = http.createServer(async (req, res) => {
     if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const body = parseForm(await readRawBody(req));
     const num = canonicalCustomerNumber(body.number);
+    let redirect = '/view?number=' + encodeURIComponent(num);
     if (num) {
-      await updateCustomer(num, customer => {
+      const hasWebsite = Object.prototype.hasOwnProperty.call(body, 'website');
+      let shouldRefresh = false;
+      let websiteInvalid = false;
+      await updateCustomer(num, async customer => {
         customer.business_name = body.business_name || '';
         customer.prompt = body.prompt || '';
+        if (hasWebsite) {
+          const applied = await applyWebsiteField(customer, body.website);
+          if (!applied.ok) websiteInvalid = true;
+          else shouldRefresh = applied.refresh;
+        }
         if (!customer.calls) customer.calls = [];
         return customer;
       });
+      if (websiteInvalid) redirect += '&website_invalid=1';
+      else if (shouldRefresh) {
+        const refreshed = await refreshCustomerWebsiteKnowledge(num);
+        redirect += refreshed.ok ? '&website_saved=1' : '&website_error=1';
+      }
     }
-    res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
+    redirect += '#profile';
+    res.writeHead(302, { Location: redirect });
     return res.end();
   }
 
@@ -2246,5 +3197,30 @@ module.exports = {
   mapPlanToPriceId,
   setStripeClientForTests,
   stripeCheckoutConfigured,
-  resetCheckoutRateLimitForTests
+  resetCheckoutRateLimitForTests,
+  normalizeWebsiteUrl,
+  normalizeSummaryEmail,
+  customerSummaryEmail,
+  buildCallSummaryEmail,
+  sendPendingCallSummaryEmail,
+  queueCallSummaryEmail,
+  extractCallerNumber,
+  setBrevoFetchForTests,
+  setRecordingDownloadForTests,
+  clearSummaryEmailTimersForTests,
+  SUMMARY_EMAIL_MAX_ATTACHMENT_BYTES,
+  isPrivateIp,
+  hostnameLooksPrivate,
+  assertPublicHttpUrl,
+  htmlToText,
+  pickInternalWebsitePages,
+  buildCustomerInstructions,
+  refreshCustomerWebsiteKnowledge,
+  collectWebsiteText,
+  setWebsiteFetchForTests,
+  setWebsiteLookupForTests,
+  setWebsiteSummarizerForTests,
+  waitForWebsiteRefreshForTests,
+  WEBSITE_FETCH_ERROR,
+  WEBSITE_SUMMARY_MAX_CHARS
 };
