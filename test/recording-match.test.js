@@ -5,6 +5,7 @@ const {
   attachRecordingToData,
   recordingAlreadyAttached,
   playHref,
+  callStableId,
   MATCH_WINDOW_MS
 } = require('../server');
 
@@ -81,5 +82,17 @@ describe('recording matching', () => {
     });
     assert.equal(result.created, true);
     assert.equal(data['+15551212'].calls.length, 2);
+  });
+
+  it('identifies calls by a stable id rather than list position', () => {
+    assert.equal(callStableId({ id: 'abc123', summary: 'one' }), 'abc123');
+    assert.equal(
+      callStableId({ recordingSid: 'REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', summary: 'one' }),
+      'rec:REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    );
+    const first = callStableId({ timeIso: '2027-01-01T00:00:00.000Z', summary: 'same' });
+    const second = callStableId({ timeIso: '2027-01-01T00:00:00.000Z', summary: 'same' });
+    assert.equal(first, second);
+    assert.match(first, /^legacy:/);
   });
 });

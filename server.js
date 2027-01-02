@@ -304,10 +304,11 @@ async function normalizeStoredCustomers() {
     if (uniqueKeys.length === 1 && uniqueKeys[0] === canonical) {
       const current = all[canonical] && typeof all[canonical] === 'object' ? all[canonical] : {};
       const normalized = normalizeCustomerPhoneFields(current);
-      if (customerPhoneFieldsChanged(current, normalized)) {
-        await saveCustomer(canonical, normalized);
+      const withIds = ensureCallIds(normalized);
+      if (customerPhoneFieldsChanged(current, withIds.data) || withIds.changed) {
+        await saveCustomer(canonical, withIds.data);
         merged += 1;
-        console.log('Normalized stored phone fields for', canonical);
+        console.log('Normalized stored customer record for', canonical);
       }
       continue;
     }
@@ -323,7 +324,7 @@ async function normalizeStoredCustomers() {
       const overlayDonorProfile = donorKey !== canonical;
       next = mergeCustomerRecords(next, all[donorKey], { overlayDonorProfile });
     }
-    next = normalizeCustomerPhoneFields(next);
+    next = ensureCallIds(normalizeCustomerPhoneFields(next)).data;
     if (!Array.isArray(next.calls)) next.calls = [];
     await saveCustomer(canonical, next);
     for (const key of uniqueKeys) {
@@ -369,7 +370,7 @@ async function updateCustomer(number, mutator) {
       ...existing,
       calls: Array.isArray(existing.calls) ? existing.calls.slice() : []
     };
-    const next = normalizeCustomerPhoneFields((await mutator(current)) || current);
+    const next = ensureCallIds(normalizeCustomerPhoneFields((await mutator(current)) || current)).data;
     await saveCustomer(canonical, next);
     await deleteCustomerAliases(canonical);
     return next;
@@ -741,6 +742,76 @@ function playHref(call) {
   if (call && typeof call.recording === 'string' && call.recording.startsWith('/recordings/')) return call.recording;
   return '';
 }
+function newCallId() {
+  return crypto.randomBytes(12).toString('hex');
+}
+function callStableId(call) {
+  if (!call || typeof call !== 'object') return '';
+  if (call.id) return String(call.id);
+  if (call.recordingSid) return `rec:${call.recordingSid}`;
+  if (call.callSid) return `sid:${call.callSid}`;
+  const basis = [call.timeIso || '', call.time || '', call.summary || '', call.transcript || ''].join('|');
+  return `legacy:${crypto.createHash('sha256').update(basis).digest('hex').slice(0, 24)}`;
+}
+function recordingSidFromCall(call) {
+  if (!call) return '';
+  if (call.recordingSid) return String(call.recordingSid);
+  const href = playHref(call);
+  const match = href.match(/^\/recordings\/(RE[0-9a-fA-F]{32})$/);
+  return match ? match[1] : '';
+}
+function ensureCallIds(data) {
+  if (!data || typeof data !== 'object') return { data, changed: false };
+  const calls = Array.isArray(data.calls) ? data.calls : [];
+  let changed = false;
+  const nextCalls = calls.map(call => {
+    if (!call || typeof call !== 'object') return call;
+    if (call.id) return call;
+    changed = true;
+    return { ...call, id: callStableId(call) };
+  });
+  return { data: { ...data, calls: nextCalls }, changed };
+}
+function recordingActionsHtml(call, number, redirectTo) {
+  const href = playHref(call);
+  const play = href ? `<a href="${href}" target="_blank">Play</a>` : '—';
+  const callId = callStableId(call);
+  if (!callId) return play;
+  return `${play} <form method="POST" action="/delete-call" onsubmit="return confirm('Delete this call and its recording? This can\\'t be undone');" style="display:inline;margin:0 0 0 8px;">
+    <input type="hidden" name="call_id" value="${escapeHtml(callId)}">
+    <input type="hidden" name="number" value="${escapeHtml(number || '')}">
+    <input type="hidden" name="redirect" value="${escapeHtml(redirectTo || '/portal')}">
+    <button class="btn-danger" type="submit">Delete</button>
+  </form>`;
+}
+function safeCallDeleteRedirect(value, fallback) {
+  const raw = String(value || '');
+  if (raw === '/portal' || raw === '/') return '/portal';
+  if (/^\/view\?number=/.test(raw)) return raw;
+  return fallback || '/portal';
+}
+async function deleteTwilioRecording(recordingSid) {
+  if (!recordingSid) return { deleted: false, reason: 'missing' };
+  if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) {
+    console.log('Twilio recording delete skipped; credentials missing', recordingSid);
+    return { deleted: false, reason: 'missing-credentials' };
+  }
+  try {
+    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings/${encodeURIComponent(recordingSid)}.json`, {
+      method: 'DELETE',
+      headers: { Authorization: twilioAuthHeader() }
+    });
+    if (res.status === 204 || res.status === 200 || res.status === 404) {
+      console.log('Twilio recording delete', recordingSid, res.status);
+      return { deleted: true, status: res.status };
+    }
+    const body = await readResponseBody(res);
+    throw new Error(`Twilio DELETE recording ${recordingSid} -> ${res.status} ${body}`);
+  } catch (err) {
+    console.error('Twilio recording delete failed', recordingSid, err.message || err);
+    return { deleted: false, reason: 'error' };
+  }
+}
 function attachRecordingToData(data, { number, recordingSid, callSid, callStartMs }) {
   if (!number || !recordingSid) return { attached: false, reason: 'missing-fields' };
   if (recordingAlreadyAttached(data, recordingSid)) return { attached: false, reason: 'duplicate' };
@@ -764,10 +835,12 @@ function attachRecordingToData(data, { number, recordingSid, callSid, callStartM
     calls[matchIndex].recordingSid = recordingSid;
     calls[matchIndex].callSid = callSid || calls[matchIndex].callSid || '';
     if (!calls[matchIndex].timeIso) calls[matchIndex].timeIso = new Date(startMs).toISOString();
+    if (!calls[matchIndex].id) calls[matchIndex].id = callStableId(calls[matchIndex]);
     return { attached: true, created: false, index: matchIndex };
   }
   const start = new Date(startMs);
   calls.unshift({
+    id: newCallId(),
     time: start.toLocaleString(),
     timeIso: start.toISOString(),
     summary: '(no summary)',
@@ -794,9 +867,10 @@ async function savePortalCall(number, summary, extra = {}) {
       latest.transcript = transcript;
       latest.time = time;
       latest.timeIso = timeIso;
+      if (!latest.id) latest.id = callStableId(latest);
       console.log('Filled summary onto existing recording entry for', number);
     } else {
-      customer.calls.unshift({ time, timeIso, summary, transcript, recording: '' });
+      customer.calls.unshift({ id: newCallId(), time, timeIso, summary, transcript, recording: '' });
     }
     if (customer.calls.length > 100) customer.calls.length = 100;
     return customer;
@@ -1214,9 +1288,8 @@ const server = http.createServer(async (req, res) => {
     }
     calls = calls.slice(0, 50);
     const rows = calls.map(c => {
-      const href = playHref(c);
       const transcript = c.transcript ? `<details><summary>Full transcript</summary><div style="white-space:pre-wrap;margin-top:8px;">${escapeHtml(c.transcript)}</div></details>` : '';
-      return `<tr><td>${escapeHtml(c.time||'')}</td><td>${escapeHtml(c.number||'')}</td><td>${escapeHtml(c.business||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(c.summary||'—')}${transcript}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
+      return `<tr><td>${escapeHtml(c.time||'')}</td><td>${escapeHtml(c.number||'')}</td><td>${escapeHtml(c.business||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(c.summary||'—')}${transcript}</td><td>${recordingActionsHtml(c, c.number, '/portal')}</td></tr>`;
     }).join('');
     const content = `<h1>Call history</h1><div class="card"><table><thead><tr><th>Time</th><th>Number</th><th>Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="4">No calls yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
@@ -1358,8 +1431,7 @@ const server = http.createServer(async (req, res) => {
     const match = findCustomerEntry(data, num);
     const c = (match && match.data) || {};
     const calls = (c.calls||[]).map(call => {
-      const href = playHref(call);
-      return `<tr><td>${escapeHtml(call.time||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(call.summary||'')}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
+      return `<tr><td>${escapeHtml(call.time||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(call.summary||'')}</td><td>${recordingActionsHtml(call, num, '/view?number=' + encodeURIComponent(num))}</td></tr>`;
     }).join('');
     const content = `<h1>${escapeHtml(c.business_name || num)}</h1><p><a href="/customers">&larr; Back to customers</a></p>
       <div class="card"><h2>Calls</h2><table><thead><tr><th>Time</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${calls||'<tr><td colspan="3">No calls</td></tr>'}</tbody></table></div>
@@ -1421,6 +1493,52 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
+  if (path === '/delete-call' && req.method === 'POST' && session) {
+    const body = parseForm(await readRawBody(req));
+    const callId = String(body.call_id || '').trim();
+    const requestedNumber = canonicalCustomerNumber(body.number);
+    const fallbackRedirect = user.role === 'admin' && requestedNumber
+      ? `/view?number=${encodeURIComponent(requestedNumber)}`
+      : '/portal';
+    const redirectTo = safeCallDeleteRedirect(body.redirect, fallbackRedirect);
+    if (!callId) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('missing call');
+    }
+    let ownerNumber = requestedNumber;
+    if (user.role === 'admin') {
+      if (!ownerNumber) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' });
+        return res.end('missing number');
+      }
+    } else if (user.role === 'customer' && user.number) {
+      ownerNumber = canonicalCustomerNumber(user.number);
+      if (requestedNumber && !numbersMatch(requestedNumber, ownerNumber)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        return res.end('Forbidden');
+      }
+    } else {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Forbidden');
+    }
+    const customer = (await loadCustomer(ownerNumber)) || {};
+    const calls = Array.isArray(customer.calls) ? customer.calls : [];
+    const match = calls.find(call => callStableId(call) === callId || (call && call.id && String(call.id) === callId));
+    if (!match) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('call not found');
+    }
+    const recordingSid = recordingSidFromCall(match);
+    if (recordingSid) await deleteTwilioRecording(recordingSid);
+    await updateCustomer(ownerNumber, current => {
+      current.calls = (current.calls || []).filter(call => callStableId(call) !== callId && !(call && call.id && String(call.id) === callId));
+      return current;
+    });
+    console.log('Deleted call', callId, 'for', ownerNumber, 'by', session.email);
+    res.writeHead(302, { Location: redirectTo });
+    return res.end();
+  }
+
   if (path === '/delete-customer' && req.method === 'POST' && session) {
     if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const body = parseForm(await readRawBody(req));
@@ -1474,6 +1592,8 @@ module.exports = {
   recordingAlreadyAttached,
   findRecordingOwner,
   playHref,
+  callStableId,
+  recordingSidFromCall,
   callEntryTimeMs,
   savePortalCall,
   MATCH_WINDOW_MS,

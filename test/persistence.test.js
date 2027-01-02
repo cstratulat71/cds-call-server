@@ -7,10 +7,14 @@ process.env.SUPABASE_URL = 'https://supabase.test';
 process.env.SUPABASE_SERVICE_ROLE = 'test-service-role-not-a-real-key';
 process.env.ADMIN_EMAIL = 'admin@example.com';
 process.env.ADMIN_PASSWORD = 'admin-test-password';
+process.env.TWILIO_ACCOUNT_SID = 'ACtestaccountsid000000000000000000';
+process.env.TWILIO_AUTH_TOKEN = 'twilio-test-token';
 
 const originalFetch = global.fetch;
 const rows = new Map();
 let failWrites = false;
+let failTwilioDelete = false;
+const twilioDeletes = [];
 
 function jsonResponse(status, payload) {
   const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -24,6 +28,11 @@ function jsonResponse(status, payload) {
 
 global.fetch = async (url, opts = {}) => {
   const href = String(url);
+  if (href.startsWith('https://api.twilio.com/')) {
+    twilioDeletes.push({ href, method: String(opts.method || 'GET').toUpperCase() });
+    if (failTwilioDelete) return jsonResponse(500, 'twilio delete failed');
+    return jsonResponse(204, '');
+  }
   if (!href.startsWith('https://supabase.test/rest/v1/customers')) {
     return originalFetch(url, opts);
   }
@@ -125,6 +134,8 @@ describe('Supabase persistence and login', () => {
   beforeEach(() => {
     rows.clear();
     failWrites = false;
+    failTwilioDelete = false;
+    twilioDeletes.length = 0;
     process.env.ADMIN_PASSWORD = 'admin-test-password';
   });
 
@@ -534,5 +545,180 @@ describe('Supabase persistence and login', () => {
     assert.equal(deleted.status, 302);
     assert.equal(deleted.headers.location, '/customers');
     assert.equal(rows.has('+15550009998'), false);
+  });
+
+  it('lets a customer delete their own call by stable id and keeps Play on the remaining call', async () => {
+    await request(port, 'POST', '/set-prompt', {
+      number: '+15550001212',
+      prompt: 'Hello',
+      email: 'calls@example.com',
+      password: 'customer-secret',
+      business_name: 'Calls Co'
+    });
+    rows.set('+15550001212', {
+      ...rows.get('+15550001212'),
+      calls: [
+        {
+          id: 'call-keep',
+          time: 'later',
+          summary: 'keep this call',
+          transcript: 'full keep transcript',
+          recording: '/recordings/REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          recordingSid: 'REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        },
+        {
+          id: 'call-delete',
+          time: 'earlier',
+          summary: 'delete this call',
+          transcript: 'full delete transcript',
+          recording: '/recordings/REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          recordingSid: 'REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        }
+      ]
+    });
+    const login = await request(port, 'POST', '/login', {
+      email: 'calls@example.com',
+      password: 'customer-secret'
+    });
+    const cookie = cookieFrom(login);
+    const portal = await request(port, 'GET', '/portal', null, { Cookie: cookie });
+    assert.equal(portal.status, 200);
+    assert.match(portal.body, /Play/);
+    assert.match(portal.body, /Delete/);
+    assert.match(portal.body, /Full transcript/);
+    assert.match(portal.body, /keep this call/);
+    assert.match(portal.body, /\/recordings\/REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/);
+
+    const deleted = await formRequest(
+      port,
+      'POST',
+      '/delete-call',
+      'call_id=call-delete&number=%2B15550001212&redirect=%2Fportal',
+      { Cookie: cookie }
+    );
+    assert.equal(deleted.status, 302);
+    assert.equal(deleted.headers.location, '/portal');
+    const stored = rows.get('+15550001212');
+    assert.equal(stored.calls.length, 1);
+    assert.equal(stored.calls[0].id, 'call-keep');
+    assert.equal(stored.calls[0].summary, 'keep this call');
+    assert.equal(stored.login.email, 'calls@example.com');
+    assert.equal(twilioDeletes.length, 1);
+    assert.match(twilioDeletes[0].href, /REbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/);
+
+    const after = await request(port, 'GET', '/portal', null, { Cookie: cookie });
+    assert.match(after.body, /keep this call/);
+    assert.match(after.body, /Play/);
+    assert.doesNotMatch(after.body, /delete this call/);
+  });
+
+  it('still removes the call from history when the Twilio recording delete fails', async () => {
+    failTwilioDelete = true;
+    rows.set('+15550001313', {
+      business_name: 'Fail Twilio',
+      calls: [{
+        id: 'call-twilio-fail',
+        summary: 'remove me',
+        recordingSid: 'REcccccccccccccccccccccccccccccccc',
+        recording: '/recordings/REcccccccccccccccccccccccccccccccc'
+      }],
+      login: {
+        email: 'twiliofail@example.com',
+        password_hash: crypto.createHash('sha256').update('customer-secret').digest('hex'),
+        role: 'customer'
+      }
+    });
+    const login = await request(port, 'POST', '/login', {
+      email: 'twiliofail@example.com',
+      password: 'customer-secret'
+    });
+    const deleted = await formRequest(
+      port,
+      'POST',
+      '/delete-call',
+      'call_id=call-twilio-fail&number=%2B15550001313&redirect=%2Fportal',
+      { Cookie: cookieFrom(login) }
+    );
+    assert.equal(deleted.status, 302);
+    assert.equal(rows.get('+15550001313').calls.length, 0);
+    assert.equal(twilioDeletes.length, 1);
+  });
+
+  it('rejects unauthenticated call deletes and stops a customer from deleting another customer call', async () => {
+    rows.set('+15550001414', {
+      business_name: 'Owner Co',
+      calls: [{ id: 'owner-call', summary: 'owner call', recordingSid: 'REdddddddddddddddddddddddddddddddd' }],
+      login: {
+        email: 'owner-calls@example.com',
+        password_hash: crypto.createHash('sha256').update('customer-secret').digest('hex'),
+        role: 'customer'
+      }
+    });
+    rows.set('+15550001515', {
+      business_name: 'Other Co',
+      calls: [{ id: 'other-call', summary: 'other call' }],
+      login: {
+        email: 'other-calls@example.com',
+        password_hash: crypto.createHash('sha256').update('customer-secret').digest('hex'),
+        role: 'customer'
+      }
+    });
+    const unauthenticated = await formRequest(port, 'POST', '/delete-call', 'call_id=owner-call&number=%2B15550001414');
+    assert.equal(unauthenticated.status, 302);
+    assert.equal(unauthenticated.headers.location, '/login');
+    assert.equal(rows.get('+15550001414').calls.length, 1);
+
+    const login = await request(port, 'POST', '/login', {
+      email: 'other-calls@example.com',
+      password: 'customer-secret'
+    });
+    const forbidden = await formRequest(
+      port,
+      'POST',
+      '/delete-call',
+      'call_id=owner-call&number=%2B15550001414&redirect=%2Fportal',
+      { Cookie: cookieFrom(login) }
+    );
+    assert.equal(forbidden.status, 403);
+    assert.equal(rows.get('+15550001414').calls.length, 1);
+    assert.equal(rows.get('+15550001414').calls[0].id, 'owner-call');
+  });
+
+  it('lets an admin delete a call from the customer view by stable id', async () => {
+    rows.set('+19452125796', {
+      business_name: 'Inter Jump',
+      calls: [
+        { id: 'jump-keep', summary: 'keep jump call', recordingSid: 'REeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', recording: '/recordings/REeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' },
+        { id: 'jump-delete', summary: 'delete jump call', transcript: 'jump transcript' }
+      ],
+      login: {
+        email: 'interjump@example.com',
+        password_hash: 'scrypt$salt$hash',
+        role: 'customer'
+      }
+    });
+    const login = await request(port, 'POST', '/login', {
+      email: 'admin@example.com',
+      password: 'admin-test-password'
+    });
+    const cookie = cookieFrom(login);
+    const view = await request(port, 'GET', '/view?number=%2B19452125796', null, { Cookie: cookie });
+    assert.equal(view.status, 200);
+    assert.match(view.body, /Play/);
+    assert.match(view.body, /Delete/);
+    assert.match(view.body, /keep jump call/);
+
+    const deleted = await formRequest(
+      port,
+      'POST',
+      '/delete-call',
+      'call_id=jump-delete&number=%2B19452125796&redirect=%2Fview%3Fnumber%3D%252B19452125796',
+      { Cookie: cookie }
+    );
+    assert.equal(deleted.status, 302);
+    const stored = rows.get('+19452125796');
+    assert.equal(stored.calls.length, 1);
+    assert.equal(stored.calls[0].id, 'jump-keep');
+    assert.equal(stored.login.email, 'interjump@example.com');
   });
 });
