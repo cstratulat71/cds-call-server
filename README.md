@@ -28,6 +28,12 @@ Customer portal logins are stored on each `customers` row inside `data.login` (`
 
 If `SUPABASE_SERVICE_ROLE` is missing, the server logs a warning and falls back to local `customers.json`. That fallback is for local development only; Render restarts wipe local files.
 
+### Phone numbers
+
+Customer phone numbers are stored and looked up in E.164 form (`+1XXXXXXXXXX`). `19452125796`, `+19452125796`, and `1 9452125796` all resolve to the same customer. On startup, and again when an admin opens **Customers**, the server merges any leftover non-E.164 duplicate rows into the `+` row: profile edits from the duplicate are kept, while the original row's calls, recordings, and `data.login` stay in place. The leftover duplicate row is then deleted.
+
+Admin users can delete a customer from **Customers** or from that customer's view page. Delete requires the admin session and a confirmation prompt.
+
 ### Supabase `customers.number` uniqueness
 
 Upserts use `POST /rest/v1/customers?on_conflict=number` with `Prefer: resolution=merge-duplicates,return=minimal`. `number` must be a primary key or have a unique constraint.

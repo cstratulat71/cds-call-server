@@ -42,6 +42,24 @@ function adminPassword() {
 function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase();
 }
+function normalizePhoneNumber(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
+  if (digits.length >= 8 && digits.length <= 15) return `+${digits}`;
+  return '';
+}
+function canonicalCustomerNumber(value) {
+  return normalizePhoneNumber(value) || String(value || '').trim();
+}
+function numbersMatch(a, b) {
+  const left = canonicalCustomerNumber(a);
+  const right = canonicalCustomerNumber(b);
+  return Boolean(left) && left === right;
+}
 function sbHeaders(extra = {}) {
   const key = supabaseKey();
   return { apikey: key, Authorization: `Bearer ${key}`, ...extra };
@@ -85,6 +103,17 @@ async function sbSet(number, data) {
     throw new Error(`Supabase write failed (${res.status})`);
   }
 }
+async function sbDelete(number) {
+  const res = await fetch(`${supabaseUrl()}/rest/v1/customers?number=eq.${encodeURIComponent(number)}`, {
+    method: 'DELETE',
+    headers: sbHeaders({ Prefer: 'return=minimal' })
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    console.error('Supabase delete failed', res.status, body);
+    throw new Error(`Supabase delete failed (${res.status})`);
+  }
+}
 async function sbAll() {
   const res = await fetch(`${supabaseUrl()}/rest/v1/customers?select=number,data`, {
     headers: sbHeaders()
@@ -114,50 +143,200 @@ function loadLocalCustomers() {
 function saveLocalCustomers(data) {
   fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
 }
-async function loadCustomers() {
+async function loadCustomersRaw() {
   if (supabaseEnabled()) return sbAll();
   return loadLocalCustomers();
 }
+async function loadCustomers() {
+  return loadCustomersRaw();
+}
+function findCustomerEntry(all, number) {
+  const canonical = canonicalCustomerNumber(number);
+  if (!canonical) return null;
+  if (all && all[canonical]) return { number: canonical, data: all[canonical] };
+  const raw = String(number || '');
+  if (raw && all && all[raw]) return { number: raw, data: all[raw] };
+  const trimmed = raw.trim();
+  if (trimmed && all && all[trimmed]) return { number: trimmed, data: all[trimmed] };
+  for (const [key, data] of Object.entries(all || {})) {
+    if (canonicalCustomerNumber(key) === canonical) return { number: key, data: data || {} };
+  }
+  return null;
+}
 async function loadCustomer(number) {
   if (!number) return null;
-  if (supabaseEnabled()) return sbGet(number);
-  const all = loadLocalCustomers();
-  return all[number] || null;
+  const canonical = canonicalCustomerNumber(number);
+  if (!canonical) return null;
+  if (supabaseEnabled()) {
+    const direct = await sbGet(canonical);
+    if (direct) return direct;
+    const raw = String(number);
+    if (raw && raw !== canonical) {
+      const legacy = await sbGet(raw);
+      if (legacy) return legacy;
+    }
+    const trimmed = raw.trim();
+    if (trimmed && trimmed !== canonical && trimmed !== raw) {
+      const legacyTrimmed = await sbGet(trimmed);
+      if (legacyTrimmed) return legacyTrimmed;
+    }
+    const match = findCustomerEntry(await sbAll(), canonical);
+    return match ? match.data : null;
+  }
+  const match = findCustomerEntry(loadLocalCustomers(), canonical);
+  return match ? match.data : null;
 }
 async function saveCustomer(number, data) {
-  if (!number) throw new Error('missing number');
+  const canonical = canonicalCustomerNumber(number);
+  if (!canonical) throw new Error('missing number');
   const payload = data && typeof data === 'object' ? data : {};
   if (supabaseEnabled()) {
-    await sbSet(number, payload);
+    await sbSet(canonical, payload);
     return;
   }
   const all = loadLocalCustomers();
-  all[number] = payload;
+  all[canonical] = payload;
   saveLocalCustomers(all);
 }
+async function deleteCustomerRecord(number) {
+  if (number == null || number === '') return;
+  const key = String(number);
+  if (!key) return;
+  if (supabaseEnabled()) {
+    await sbDelete(key);
+    return;
+  }
+  const all = loadLocalCustomers();
+  if (Object.prototype.hasOwnProperty.call(all, key)) {
+    delete all[key];
+    saveLocalCustomers(all);
+  }
+}
+async function deleteCustomerAliases(canonical, keepKey = canonical) {
+  const all = await loadCustomersRaw();
+  for (const key of Object.keys(all || {})) {
+    if (key !== keepKey && canonicalCustomerNumber(key) === canonical) {
+      await deleteCustomerRecord(key);
+    }
+  }
+}
+function callMergeKey(call) {
+  if (!call || typeof call !== 'object') return '';
+  return [call.recordingSid || '', call.callSid || '', call.timeIso || '', call.time || '', call.summary || ''].join('|');
+}
+function mergeCustomerCalls(primaryCalls, secondaryCalls) {
+  const merged = Array.isArray(primaryCalls) ? primaryCalls.slice() : [];
+  const seen = new Set(merged.map(callMergeKey).filter(Boolean));
+  for (const call of Array.isArray(secondaryCalls) ? secondaryCalls : []) {
+    const key = callMergeKey(call);
+    if (key && seen.has(key)) continue;
+    merged.push(call);
+    if (key) seen.add(key);
+  }
+  if (merged.length > 100) merged.length = 100;
+  return merged;
+}
+function mergeCustomerRecords(keeper, donor, { overlayDonorProfile = false } = {}) {
+  const base = keeper && typeof keeper === 'object' ? { ...keeper } : {};
+  const extra = donor && typeof donor === 'object' ? donor : {};
+  const next = { ...extra, ...base };
+  if (base.login) next.login = base.login;
+  else if (extra.login) next.login = extra.login;
+  if (overlayDonorProfile) {
+    if (extra.business_name) next.business_name = extra.business_name;
+    if (extra.prompt) next.prompt = extra.prompt;
+    if (extra.summary_mobile) next.summary_mobile = extra.summary_mobile;
+    if (extra.summary_email) next.summary_email = extra.summary_email;
+    if (extra.transfer_number) next.transfer_number = extra.transfer_number;
+  } else {
+    for (const field of ['business_name', 'prompt', 'summary_mobile', 'summary_email', 'transfer_number']) {
+      if (!next[field] && extra[field]) next[field] = extra[field];
+    }
+  }
+  if (!next.prompt && extra.prompt) next.prompt = extra.prompt;
+  next.calls = mergeCustomerCalls(base.calls, extra.calls);
+  return next;
+}
+function pickKeeperKey(keys, records) {
+  const canonical = canonicalCustomerNumber(keys[0]);
+  if (keys.includes(canonical)) return canonical;
+  const withLogin = keys.find(key => records[key] && records[key].login);
+  if (withLogin) return withLogin;
+  return keys.slice().sort((a, b) => ((records[b] && records[b].calls) || []).length - ((records[a] && records[a].calls) || []).length)[0];
+}
+async function normalizeStoredCustomers() {
+  const all = await loadCustomersRaw();
+  const groups = new Map();
+  for (const key of Object.keys(all || {})) {
+    const canonical = canonicalCustomerNumber(key);
+    if (!canonical) continue;
+    if (!groups.has(canonical)) groups.set(canonical, []);
+    groups.get(canonical).push(key);
+  }
+  let merged = 0;
+  for (const [canonical, keys] of groups.entries()) {
+    const uniqueKeys = [...new Set(keys)];
+    if (uniqueKeys.length === 1 && uniqueKeys[0] === canonical) continue;
+    const keeperKey = pickKeeperKey(uniqueKeys, all);
+    let next = all[keeperKey] && typeof all[keeperKey] === 'object' ? { ...all[keeperKey] } : {};
+    const donors = uniqueKeys.filter(key => key !== keeperKey);
+    donors.sort((a, b) => {
+      const aCanonical = a === canonical ? 1 : 0;
+      const bCanonical = b === canonical ? 1 : 0;
+      return aCanonical - bCanonical;
+    });
+    for (const donorKey of donors) {
+      const overlayDonorProfile = donorKey !== canonical;
+      next = mergeCustomerRecords(next, all[donorKey], { overlayDonorProfile });
+    }
+    if (!Array.isArray(next.calls)) next.calls = [];
+    await saveCustomer(canonical, next);
+    for (const key of uniqueKeys) {
+      if (key !== canonical) await deleteCustomerRecord(key);
+    }
+    merged += 1;
+    console.log('Normalized customer number', uniqueKeys.join(', '), '->', canonical);
+  }
+  if (merged) console.log('Customer number normalization merged', merged, 'record group(s)');
+  return merged;
+}
 async function withCustomerLock(number, fn) {
-  const previous = CUSTOMER_LOCKS.get(number) || Promise.resolve();
+  const lockKey = canonicalCustomerNumber(number) || String(number || '');
+  const previous = CUSTOMER_LOCKS.get(lockKey) || Promise.resolve();
   let release;
   const current = new Promise(resolve => { release = resolve; });
   const queued = previous.then(() => current, () => current);
-  CUSTOMER_LOCKS.set(number, queued);
+  CUSTOMER_LOCKS.set(lockKey, queued);
   await previous.catch(() => {});
   try {
     return await fn();
   } finally {
     release();
-    if (CUSTOMER_LOCKS.get(number) === queued) CUSTOMER_LOCKS.delete(number);
+    if (CUSTOMER_LOCKS.get(lockKey) === queued) CUSTOMER_LOCKS.delete(lockKey);
   }
 }
 async function updateCustomer(number, mutator) {
-  return withCustomerLock(number, async () => {
-    const existing = (await loadCustomer(number)) || {};
+  const canonical = canonicalCustomerNumber(number);
+  if (!canonical) throw new Error('missing number');
+  return withCustomerLock(canonical, async () => {
+    const all = await loadCustomersRaw();
+    const matches = Object.keys(all || {}).filter(key => canonicalCustomerNumber(key) === canonical);
+    let existing = {};
+    if (matches.length) {
+      const keeperKey = pickKeeperKey(matches, all);
+      existing = all[keeperKey] && typeof all[keeperKey] === 'object' ? { ...all[keeperKey] } : {};
+      for (const key of matches) {
+        if (key === keeperKey) continue;
+        existing = mergeCustomerRecords(existing, all[key], { overlayDonorProfile: key !== canonical });
+      }
+    }
     const current = {
       ...existing,
       calls: Array.isArray(existing.calls) ? existing.calls.slice() : []
     };
     const next = (await mutator(current)) || current;
-    await saveCustomer(number, next);
+    await saveCustomer(canonical, next);
+    await deleteCustomerAliases(canonical);
     return next;
   });
 }
@@ -211,7 +390,7 @@ async function findCustomerByLoginEmail(email) {
   for (const [number, data] of Object.entries(customers || {})) {
     const login = customerLogin(data);
     if (login && login.email === wanted) {
-      return { number, data: data || {}, login };
+      return { number: canonicalCustomerNumber(number) || number, data: data || {}, login };
     }
   }
   return null;
@@ -456,7 +635,7 @@ function readRawBody(req) {
 function parseForm(raw) {
   const body = {};
   for (const [k, v] of new URLSearchParams(raw || '')) {
-    body[k] = decodeURIComponent(v.replace(/\+/g, ' '));
+    body[k] = v;
   }
   return body;
 }
@@ -470,7 +649,8 @@ const LOOKUP_DELAYS_MS = [60 * 1000, 3 * 60 * 1000, 10 * 60 * 1000];
 
 function extractE164(value) {
   const match = String(value || '').match(/\+\d{8,15}/);
-  return match ? match[0] : '';
+  if (match) return normalizePhoneNumber(match[0]) || match[0];
+  return normalizePhoneNumber(value);
 }
 function twilioAuthHeader() {
   return 'Basic ' + Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString('base64');
@@ -562,6 +742,7 @@ function attachRecordingToData(data, { number, recordingSid, callSid, callStartM
   return { attached: true, created: true, index: 0 };
 }
 async function savePortalCall(number, summary, extra = {}) {
+  number = canonicalCustomerNumber(number);
   const started = extra.timeIso ? new Date(extra.timeIso) : new Date();
   const timeIso = Number.isNaN(started.getTime()) ? new Date().toISOString() : started.toISOString();
   const time = extra.time || new Date(timeIso).toLocaleString();
@@ -587,6 +768,7 @@ async function savePortalCall(number, summary, extra = {}) {
   scheduleRecordingLookup(number);
 }
 async function lookupAndAttachRecordings(number) {
+  number = canonicalCustomerNumber(number);
   if (!number) return;
   if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) {
     console.log('Recording lookup skipped; Twilio credentials missing for', number);
@@ -625,6 +807,7 @@ async function lookupAndAttachRecordings(number) {
   }
 }
 function scheduleRecordingLookup(number) {
+  number = canonicalCustomerNumber(number);
   for (const delay of LOOKUP_DELAYS_MS) {
     setTimeout(() => {
       lookupAndAttachRecordings(number).catch(err => console.error('Recording lookup failed for', number, err.message || err));
@@ -671,6 +854,7 @@ function streamTwilioRecording(recordingSid, clientRes, redirectsLeft = 3, media
 }
 
 async function attachRecordingForNumber({ number, recordingSid, callSid, callStartMs }) {
+  number = canonicalCustomerNumber(number);
   const all = await loadCustomers();
   if (recordingAlreadyAttached(all, recordingSid)) return { attached: false, reason: 'duplicate' };
   return withCustomerLock(number, async () => {
@@ -682,7 +866,10 @@ async function attachRecordingForNumber({ number, recordingSid, callSid, callSta
       calls: Array.isArray(fresh.calls) ? fresh.calls.slice() : []
     };
     const result = attachRecordingToData(latestAll, { number, recordingSid, callSid, callStartMs });
-    if (result.attached) await saveCustomer(number, latestAll[number]);
+    if (result.attached) {
+      await saveCustomer(number, latestAll[number]);
+      await deleteCustomerAliases(number);
+    }
     return result;
   });
 }
@@ -713,6 +900,7 @@ function layout(title, content, email, user) {
       input,textarea,select{width:100%;padding:10px;border:1px solid #d1d5db;border-radius:8px;margin:6px 0 16px;font-size:1rem;}
       button,.btn{background:#0A1628;color:white;border:none;padding:10px 18px;border-radius:8px;cursor:pointer;font-weight:600;}
       .btn-secondary{background:#6b7280;}
+      .btn-danger{background:#b91c1c;padding:6px 10px;font-size:0.85rem;}
       .status{display:inline-block;padding:4px 10px;border-radius:20px;font-size:0.8rem;background:#d1fae5;color:#065f46;}
       details{margin-top:8px;}
       details summary{cursor:pointer;color:#0A1628;font-weight:600;}
@@ -779,14 +967,16 @@ const server = http.createServer(async (req, res) => {
     const body = await parseBody(req);
     const { number, prompt, summary_mobile, summary_email, transfer_number, email, password, business_name } = body;
     if (!number) { res.writeHead(400); return res.end('missing number'); }
+    const canonical = canonicalCustomerNumber(number);
+    if (!canonical) { res.writeHead(400); return res.end('missing number'); }
     try {
-      await updateCustomer(number, existing => {
+      await updateCustomer(canonical, existing => {
         const next = {
           ...existing,
           prompt: prompt || DEFAULT_PROMPT,
-          summary_mobile: summary_mobile || DEFAULT_SUMMARY_MOBILE,
+          summary_mobile: canonicalCustomerNumber(summary_mobile) || summary_mobile || DEFAULT_SUMMARY_MOBILE,
           summary_email: summary_email || '',
-          transfer_number: transfer_number || TRANSFER_NUMBER,
+          transfer_number: canonicalCustomerNumber(transfer_number) || transfer_number || TRANSFER_NUMBER,
           business_name: business_name || '',
           calls: existing.calls || []
         };
@@ -828,7 +1018,7 @@ const server = http.createServer(async (req, res) => {
         if (to) calledNumber = to.value || '';
       }
       const match = (calledNumber || '').match(/\+\d+/);
-      const cleanNumber = match ? match[0] : calledNumber;
+      const cleanNumber = canonicalCustomerNumber(match ? match[0] : calledNumber);
       const customer = (await loadCustomer(cleanNumber)) || {};
       const prompt = customer.prompt || DEFAULT_PROMPT;
       const summaryMobile = customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
@@ -923,7 +1113,7 @@ const server = http.createServer(async (req, res) => {
         console.log('Recording callback missing RecordingSid or CallSid');
       } else {
         const call = await twilioGetJson(`/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Calls/${encodeURIComponent(body.CallSid)}.json`);
-        const number = extractE164(call.to);
+        const number = canonicalCustomerNumber(extractE164(call.to) || call.to);
         const callStartMs = Date.parse(call.start_time || call.date_created || '') || Date.now();
         console.log('Recording callback resolved CallSid', body.CallSid, 'to', call.to, '->', number, 'start', call.start_time || call.date_created);
         if (!number) {
@@ -960,13 +1150,13 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(400, { 'Content-Type': 'text/plain' });
       return res.end('bad recording');
     }
-    const ownerNumber = findRecordingOwner(data, recordingSid);
+    const ownerNumber = canonicalCustomerNumber(findRecordingOwner(data, recordingSid)) || findRecordingOwner(data, recordingSid);
     if (!ownerNumber) {
       console.log('Recording playback miss', recordingSid, 'for', session.email);
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       return res.end('not found');
     }
-    if (user.role !== 'admin' && user.number !== ownerNumber) {
+    if (user.role !== 'admin' && !numbersMatch(user.number, ownerNumber)) {
       console.log('Recording playback denied', recordingSid, 'for', session.email);
       res.writeHead(403, { 'Content-Type': 'text/plain' });
       return res.end('forbidden');
@@ -981,8 +1171,9 @@ const server = http.createServer(async (req, res) => {
     if (user.role === 'admin') {
       calls = Object.entries(data).flatMap(([num, c]) => (c.calls||[]).map(call => ({...call, number:num, business: c.business_name||num})));
     } else if (user.number) {
-      const c = data[user.number] || {};
-      calls = (c.calls||[]).map(call => ({...call, number: user.number, business: c.business_name||''}));
+      const match = findCustomerEntry(data, user.number);
+      const c = (match && match.data) || {};
+      calls = (c.calls||[]).map(call => ({...call, number: canonicalCustomerNumber(user.number) || user.number, business: c.business_name||''}));
     }
     calls = calls.slice(0, 50);
     const rows = calls.map(c => {
@@ -996,10 +1187,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (path === '/settings' && req.method === 'GET') {
-    const num = user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || '');
-    const c = data[num] || {};
+    const num = canonicalCustomerNumber(user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || ''));
+    const c = (findCustomerEntry(data, num) || {}).data || {};
     const content = `<h1>Settings</h1><div class="card"><form method="POST" action="/settings">
-      <label>Phone number</label><input name="number" value="${num}" ${user.role!=='admin'?'readonly':''}>
+      <label>Phone number</label><input name="number" value="${escapeHtml(num)}" ${user.role!=='admin'?'readonly':''}>
       <label>Summary SMS mobile</label><input name="summary_mobile" value="${c.summary_mobile||''}">
       <label>Transfer number</label><input name="transfer_number" value="${c.transfer_number||''}">
       <button>Save settings</button></form></div>`;
@@ -1011,14 +1202,14 @@ const server = http.createServer(async (req, res) => {
     let body = {};
     const raw = await new Promise(r => { let b=''; req.on('data',c=>b+=c); req.on('end',()=>r(b)); });
     raw.split('&').forEach(p => { const [k,v]=p.split('='); body[decodeURIComponent(k)]=decodeURIComponent(v||''); });
-    const num = body.number;
+    const num = canonicalCustomerNumber(body.number);
     if (num) {
-      if (user.role !== 'admin' && user.number !== num) {
+      if (user.role !== 'admin' && !numbersMatch(user.number, num)) {
         res.writeHead(403); return res.end('Forbidden');
       }
       await updateCustomer(num, customer => {
-        customer.summary_mobile = body.summary_mobile || '';
-        customer.transfer_number = body.transfer_number || '';
+        customer.summary_mobile = canonicalCustomerNumber(body.summary_mobile) || body.summary_mobile || '';
+        customer.transfer_number = canonicalCustomerNumber(body.transfer_number) || body.transfer_number || '';
         if (!customer.calls) customer.calls = [];
         return customer;
       });
@@ -1028,8 +1219,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (path === '/profile' && req.method === 'GET') {
-    const num = user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || '');
-    const c = data[num] || {};
+    const num = canonicalCustomerNumber(user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0] || ''));
+    const c = (findCustomerEntry(data, num) || {}).data || {};
     const content = `<h1>Business profile</h1><div class="card"><form method="POST" action="/profile">
       <label>Business name</label><input name="business_name" value="${c.business_name||''}">
       <label>Greeting / Instructions for AI</label><textarea name="prompt" rows="8">${c.prompt||DEFAULT_PROMPT}</textarea>
@@ -1040,7 +1231,7 @@ const server = http.createServer(async (req, res) => {
 
   if (path === '/profile' && req.method === 'POST') {
     const body = parseForm(await readRawBody(req));
-    const num = user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0]);
+    const num = canonicalCustomerNumber(user.role === 'admin' ? '+14642498042' : (user.number || Object.keys(data)[0]));
     if (num) {
       await updateCustomer(num, customer => {
         customer.business_name = body.business_name || '';
@@ -1085,7 +1276,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(layout('Change password', `<div class="card"><p>Admin password is set with the ADMIN_PASSWORD environment variable and is not stored in the database.</p></div>`, session.email, user));
     }
     if (user.role === 'customer' && user.number && verifyPassword(body.current, user.password_hash)) {
-      await updateCustomer(user.number, customer => {
+      await updateCustomer(canonicalCustomerNumber(user.number), customer => {
         const login = customerLogin(customer) || { email: user.email, role: 'customer' };
         customer.login = {
           email: normalizeEmail(login.email || user.email),
@@ -1104,20 +1295,31 @@ const server = http.createServer(async (req, res) => {
 
   if (path === '/customers' && session) {
     if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    try {
+      await normalizeStoredCustomers();
+    } catch (err) {
+      console.error('Customer number normalization failed', err.message || err);
+    }
     const data = await loadCustomers();
     const rows = Object.entries(data).map(([num, c]) => 
-      `<tr><td><a href="/view?number=${encodeURIComponent(num)}">${escapeHtml(c.business_name || num)}</a></td><td>${escapeHtml(num)}</td><td>${(c.calls||[]).length}</td></tr>`
+      `<tr><td><a href="/view?number=${encodeURIComponent(num)}">${escapeHtml(c.business_name || num)}</a></td><td>${escapeHtml(num)}</td><td>${(c.calls||[]).length}</td><td>
+        <form method="POST" action="/delete-customer" onsubmit="return confirm('Delete this customer and all of its calls? This cannot be undone.');" style="margin:0;">
+          <input type="hidden" name="number" value="${escapeHtml(num)}">
+          <button class="btn-danger" type="submit">Delete</button>
+        </form>
+      </td></tr>`
     ).join('');
-    const content = `<h1>Customers</h1><div class="card"><table><thead><tr><th>Business</th><th>Number</th><th>Calls</th></tr></thead><tbody>${rows||'<tr><td colspan="3">No customers yet</td></tr>'}</tbody></table></div>`;
+    const content = `<h1>Customers</h1><div class="card"><table><thead><tr><th>Business</th><th>Number</th><th>Calls</th><th></th></tr></thead><tbody>${rows||'<tr><td colspan="4">No customers yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Customers', content, session.email, user));
   }
 
   if (path === '/view' && session) {
     if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
-    const num = url.searchParams.get('number');
+    const num = canonicalCustomerNumber(url.searchParams.get('number'));
     const data = await loadCustomers();
-    const c = data[num] || {};
+    const match = findCustomerEntry(data, num);
+    const c = (match && match.data) || {};
     const calls = (c.calls||[]).map(call => {
       const href = playHref(call);
       return `<tr><td>${escapeHtml(call.time||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(call.summary||'')}</td><td>${href?`<a href="${href}" target="_blank">Play</a>`:'—'}</td></tr>`;
@@ -1139,6 +1341,12 @@ const server = http.createServer(async (req, res) => {
           <label>AI Prompt / Greeting</label><textarea name="prompt" rows="6">${escapeHtml(c.prompt||'')}</textarea>
           <button>Save profile</button>
         </form>
+      </div>
+      <div class="card">
+        <form method="POST" action="/delete-customer" onsubmit="return confirm('Delete this customer and all of its calls? This cannot be undone.');">
+          <input type="hidden" name="number" value="${escapeHtml(num)}">
+          <button class="btn-danger" type="submit">Delete customer</button>
+        </form>
       </div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout((c.business_name||num).replace(/\+/g, " "), content, session.email, user));
@@ -1147,11 +1355,11 @@ const server = http.createServer(async (req, res) => {
   if (path === '/view-settings' && req.method === 'POST' && session) {
     if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const body = parseForm(await readRawBody(req));
-    const num = body.number;
+    const num = canonicalCustomerNumber(body.number);
     if (num) {
       await updateCustomer(num, customer => {
-        customer.summary_mobile = body.summary_mobile || '';
-        customer.transfer_number = body.transfer_number || '';
+        customer.summary_mobile = canonicalCustomerNumber(body.summary_mobile) || body.summary_mobile || '';
+        customer.transfer_number = canonicalCustomerNumber(body.transfer_number) || body.transfer_number || '';
         if (!customer.calls) customer.calls = [];
         return customer;
       });
@@ -1163,7 +1371,7 @@ const server = http.createServer(async (req, res) => {
   if (path === '/view-profile' && req.method === 'POST' && session) {
     if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
     const body = parseForm(await readRawBody(req));
-    const num = body.number;
+    const num = canonicalCustomerNumber(body.number);
     if (num) {
       await updateCustomer(num, customer => {
         customer.business_name = body.business_name || '';
@@ -1173,6 +1381,23 @@ const server = http.createServer(async (req, res) => {
       });
     }
     res.writeHead(302, { Location: '/view?number=' + encodeURIComponent(num) });
+    return res.end();
+  }
+
+  if (path === '/delete-customer' && req.method === 'POST' && session) {
+    if (user.role !== 'admin') { res.writeHead(403); return res.end('Forbidden'); }
+    const body = parseForm(await readRawBody(req));
+    const num = canonicalCustomerNumber(body.number);
+    if (num) {
+      const all = await loadCustomersRaw();
+      for (const key of Object.keys(all || {})) {
+        if (key === num || canonicalCustomerNumber(key) === num) {
+          await deleteCustomerRecord(key);
+        }
+      }
+      console.log('Admin deleted customer', num, 'by', session.email);
+    }
+    res.writeHead(302, { Location: '/customers' });
     return res.end();
   }
 
@@ -1198,7 +1423,11 @@ const server = http.createServer(async (req, res) => {
 
 if (require.main === module) {
   logStartupWarnings();
-  server.listen(PORT, () => console.log(`Professional portal on port ${PORT}`));
+  normalizeStoredCustomers()
+    .catch(err => console.error('Customer number normalization failed', err.message || err))
+    .finally(() => {
+      server.listen(PORT, () => console.log(`Professional portal on port ${PORT}`));
+    });
 }
 
 module.exports = {
@@ -1222,5 +1451,10 @@ module.exports = {
   generateShortSummary,
   SMS_MAX_CHARS,
   SHORT_SUMMARY_MAX_CHARS,
-  MISSED_CALL_SUMMARY
+  MISSED_CALL_SUMMARY,
+  normalizePhoneNumber,
+  canonicalCustomerNumber,
+  parseForm,
+  mergeCustomerRecords,
+  normalizeStoredCustomers
 };
