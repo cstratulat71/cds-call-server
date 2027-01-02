@@ -586,6 +586,7 @@ describe('Supabase persistence and login', () => {
     assert.match(portal.body, /Play/);
     assert.match(portal.body, /Delete/);
     assert.match(portal.body, /btn-play/);
+    assert.match(portal.body, /call-actions/);
     assert.match(portal.body, /Full transcript/);
     assert.match(portal.body, /keep this call/);
     assert.match(portal.body, /href="\/recordings\/REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
@@ -709,6 +710,7 @@ describe('Supabase persistence and login', () => {
     assert.match(view.body, /Play/);
     assert.match(view.body, /Delete/);
     assert.match(view.body, /btn-play/);
+    assert.match(view.body, /call-actions/);
     assert.match(view.body, /keep jump call/);
     assert.match(view.body, /href="\/recordings\/REeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"/);
 
