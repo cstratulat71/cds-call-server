@@ -60,6 +60,26 @@ function numbersMatch(a, b) {
   const right = canonicalCustomerNumber(b);
   return Boolean(left) && left === right;
 }
+function normalizeStoredPhoneField(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  return normalizePhoneNumber(raw) || raw;
+}
+function normalizeCustomerPhoneFields(data) {
+  if (!data || typeof data !== 'object') return data;
+  const next = { ...data };
+  if (Object.prototype.hasOwnProperty.call(next, 'summary_mobile')) {
+    next.summary_mobile = next.summary_mobile ? normalizeStoredPhoneField(next.summary_mobile) : next.summary_mobile;
+  }
+  if (Object.prototype.hasOwnProperty.call(next, 'transfer_number')) {
+    next.transfer_number = next.transfer_number ? normalizeStoredPhoneField(next.transfer_number) : next.transfer_number;
+  }
+  return next;
+}
+function customerPhoneFieldsChanged(before, after) {
+  return String((before && before.summary_mobile) || '') !== String((after && after.summary_mobile) || '')
+    || String((before && before.transfer_number) || '') !== String((after && after.transfer_number) || '');
+}
 function sbHeaders(extra = {}) {
   const key = supabaseKey();
   return { apikey: key, Authorization: `Bearer ${key}`, ...extra };
@@ -148,7 +168,12 @@ async function loadCustomersRaw() {
   return loadLocalCustomers();
 }
 async function loadCustomers() {
-  return loadCustomersRaw();
+  const all = await loadCustomersRaw();
+  const out = {};
+  for (const [number, data] of Object.entries(all || {})) {
+    out[number] = normalizeCustomerPhoneFields(data || {});
+  }
+  return out;
 }
 function findCustomerEntry(all, number) {
   const canonical = canonicalCustomerNumber(number);
@@ -169,27 +194,27 @@ async function loadCustomer(number) {
   if (!canonical) return null;
   if (supabaseEnabled()) {
     const direct = await sbGet(canonical);
-    if (direct) return direct;
+    if (direct) return normalizeCustomerPhoneFields(direct);
     const raw = String(number);
     if (raw && raw !== canonical) {
       const legacy = await sbGet(raw);
-      if (legacy) return legacy;
+      if (legacy) return normalizeCustomerPhoneFields(legacy);
     }
     const trimmed = raw.trim();
     if (trimmed && trimmed !== canonical && trimmed !== raw) {
       const legacyTrimmed = await sbGet(trimmed);
-      if (legacyTrimmed) return legacyTrimmed;
+      if (legacyTrimmed) return normalizeCustomerPhoneFields(legacyTrimmed);
     }
     const match = findCustomerEntry(await sbAll(), canonical);
-    return match ? match.data : null;
+    return match ? normalizeCustomerPhoneFields(match.data) : null;
   }
   const match = findCustomerEntry(loadLocalCustomers(), canonical);
-  return match ? match.data : null;
+  return match ? normalizeCustomerPhoneFields(match.data) : null;
 }
 async function saveCustomer(number, data) {
   const canonical = canonicalCustomerNumber(number);
   if (!canonical) throw new Error('missing number');
-  const payload = data && typeof data === 'object' ? data : {};
+  const payload = normalizeCustomerPhoneFields(data && typeof data === 'object' ? data : {});
   if (supabaseEnabled()) {
     await sbSet(canonical, payload);
     return;
@@ -255,7 +280,7 @@ function mergeCustomerRecords(keeper, donor, { overlayDonorProfile = false } = {
   }
   if (!next.prompt && extra.prompt) next.prompt = extra.prompt;
   next.calls = mergeCustomerCalls(base.calls, extra.calls);
-  return next;
+  return normalizeCustomerPhoneFields(next);
 }
 function pickKeeperKey(keys, records) {
   const canonical = canonicalCustomerNumber(keys[0]);
@@ -276,7 +301,16 @@ async function normalizeStoredCustomers() {
   let merged = 0;
   for (const [canonical, keys] of groups.entries()) {
     const uniqueKeys = [...new Set(keys)];
-    if (uniqueKeys.length === 1 && uniqueKeys[0] === canonical) continue;
+    if (uniqueKeys.length === 1 && uniqueKeys[0] === canonical) {
+      const current = all[canonical] && typeof all[canonical] === 'object' ? all[canonical] : {};
+      const normalized = normalizeCustomerPhoneFields(current);
+      if (customerPhoneFieldsChanged(current, normalized)) {
+        await saveCustomer(canonical, normalized);
+        merged += 1;
+        console.log('Normalized stored phone fields for', canonical);
+      }
+      continue;
+    }
     const keeperKey = pickKeeperKey(uniqueKeys, all);
     let next = all[keeperKey] && typeof all[keeperKey] === 'object' ? { ...all[keeperKey] } : {};
     const donors = uniqueKeys.filter(key => key !== keeperKey);
@@ -289,6 +323,7 @@ async function normalizeStoredCustomers() {
       const overlayDonorProfile = donorKey !== canonical;
       next = mergeCustomerRecords(next, all[donorKey], { overlayDonorProfile });
     }
+    next = normalizeCustomerPhoneFields(next);
     if (!Array.isArray(next.calls)) next.calls = [];
     await saveCustomer(canonical, next);
     for (const key of uniqueKeys) {
@@ -297,7 +332,7 @@ async function normalizeStoredCustomers() {
     merged += 1;
     console.log('Normalized customer number', uniqueKeys.join(', '), '->', canonical);
   }
-  if (merged) console.log('Customer number normalization merged', merged, 'record group(s)');
+  if (merged) console.log('Customer number normalization updated', merged, 'record group(s)');
   return merged;
 }
 async function withCustomerLock(number, fn) {
@@ -334,7 +369,7 @@ async function updateCustomer(number, mutator) {
       ...existing,
       calls: Array.isArray(existing.calls) ? existing.calls.slice() : []
     };
-    const next = (await mutator(current)) || current;
+    const next = normalizeCustomerPhoneFields((await mutator(current)) || current);
     await saveCustomer(canonical, next);
     await deleteCustomerAliases(canonical);
     return next;
@@ -488,10 +523,11 @@ function escapeHtml(value) {
 }
 
 function sendSms(to, body, from) {
-  if (!to || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) return;
-  const fromNumber = from || TWILIO_FROM_NUMBER;
+  const toNumber = normalizePhoneNumber(to) || to;
+  if (!toNumber || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) return;
+  const fromNumber = normalizePhoneNumber(from || TWILIO_FROM_NUMBER) || from || TWILIO_FROM_NUMBER;
   const auth = Buffer.from(`${TWILIO_ACCOUNT_SID}:${TWILIO_AUTH_TOKEN}`).toString('base64');
-  const postData = `To=${encodeURIComponent(to)}&From=${encodeURIComponent(fromNumber)}&Body=${encodeURIComponent(body)}`;
+  const postData = `To=${encodeURIComponent(toNumber)}&From=${encodeURIComponent(fromNumber)}&Body=${encodeURIComponent(body)}`;
   const req = https.request({
     hostname: 'api.twilio.com',
     path: `/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Messages.json`,
@@ -501,7 +537,7 @@ function sendSms(to, body, from) {
     let responseBody = '';
     res.on('data', c => { responseBody += c; });
     res.on('end', () => {
-      console.log('SMS status:', res.statusCode, 'from', fromNumber, 'to', to);
+      console.log('SMS status:', res.statusCode, 'from', fromNumber, 'to', toNumber);
       if (res.statusCode >= 400) console.error('SMS error body:', responseBody);
     });
   });
@@ -612,7 +648,8 @@ function callerSpeechText(call) {
   return leftover;
 }
 function transferCall(callId, transferTo) {
-  const data = JSON.stringify({ target_uri: `tel:${transferTo || TRANSFER_NUMBER}` });
+  const target = normalizePhoneNumber(transferTo || TRANSFER_NUMBER) || transferTo || TRANSFER_NUMBER;
+  const data = JSON.stringify({ target_uri: `tel:${target}` });
   const req = https.request({
     hostname: 'api.grok.com',
     path: `/v1/realtime/calls/${callId}/refer`,
@@ -1021,8 +1058,8 @@ const server = http.createServer(async (req, res) => {
       const cleanNumber = canonicalCustomerNumber(match ? match[0] : calledNumber);
       const customer = (await loadCustomer(cleanNumber)) || {};
       const prompt = customer.prompt || DEFAULT_PROMPT;
-      const summaryMobile = customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
-      const transferTo = customer.transfer_number || TRANSFER_NUMBER;
+      const summaryMobile = normalizePhoneNumber(customer.summary_mobile) || customer.summary_mobile || DEFAULT_SUMMARY_MOBILE;
+      const transferTo = normalizePhoneNumber(customer.transfer_number) || customer.transfer_number || TRANSFER_NUMBER;
       const businessName = customer.business_name || '';
       const callStartedAt = new Date();
       const callState = {
@@ -1454,6 +1491,7 @@ module.exports = {
   MISSED_CALL_SUMMARY,
   normalizePhoneNumber,
   canonicalCustomerNumber,
+  normalizeCustomerPhoneFields,
   parseForm,
   mergeCustomerRecords,
   normalizeStoredCustomers

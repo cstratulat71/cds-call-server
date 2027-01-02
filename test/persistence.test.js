@@ -438,6 +438,53 @@ describe('Supabase persistence and login', () => {
     assert.equal(stored.login.email, 'interjump@example.com');
   });
 
+  it('normalizes summary and transfer numbers on a customer that has no duplicate', async () => {
+    rows.set('+19452125796', {
+      business_name: 'Inter Jump',
+      prompt: 'Keep prompt',
+      summary_mobile: ' 64211218957',
+      transfer_number: '2143931227',
+      calls: [{ summary: 'kept call' }],
+      login: {
+        email: 'interjump@example.com',
+        password_hash: 'scrypt$salt$hash',
+        role: 'customer'
+      }
+    });
+    await serverModule.normalizeStoredCustomers();
+    const stored = rows.get('+19452125796');
+    assert.equal(stored.summary_mobile, '+64211218957');
+    assert.equal(stored.transfer_number, '+12143931227');
+    assert.equal(stored.prompt, 'Keep prompt');
+    assert.equal(stored.calls.length, 1);
+    assert.equal(stored.login.email, 'interjump@example.com');
+    assert.equal(stored.login.password_hash, 'scrypt$salt$hash');
+
+    await serverModule.normalizeStoredCustomers();
+    const again = rows.get('+19452125796');
+    assert.equal(again.summary_mobile, '+64211218957');
+    assert.equal(again.transfer_number, '+12143931227');
+    assert.equal(again.login.password_hash, 'scrypt$salt$hash');
+  });
+
+  it('shows normalized summary and transfer numbers on the admin customer page', async () => {
+    rows.set('+19452125796', {
+      business_name: 'Inter Jump',
+      summary_mobile: '64211218957',
+      transfer_number: '(214) 393-1227',
+      calls: []
+    });
+    const login = await request(port, 'POST', '/login', {
+      email: 'admin@example.com',
+      password: 'admin-test-password'
+    });
+    const view = await request(port, 'GET', '/view?number=%2B19452125796', null, { Cookie: cookieFrom(login) });
+    assert.equal(view.status, 200);
+    assert.match(view.body, /value="\+64211218957"/);
+    assert.match(view.body, /value="\+12143931227"/);
+    assert.doesNotMatch(view.body, /value="64211218957"/);
+  });
+
   it('rejects customer delete without an admin session', async () => {
     rows.set('+15550009999', { business_name: 'Delete Me', calls: [] });
     const unauthenticated = await formRequest(port, 'POST', '/delete-customer', 'number=%2B15550009999');
