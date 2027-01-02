@@ -171,6 +171,51 @@ describe('call summary emails', () => {
     assert.equal(sent.length, 1);
   });
 
+  it('sends without a recording after the trunk lookup fallback', async () => {
+    fs.writeFileSync(customersFile, JSON.stringify({
+      '+19452125796': {
+        business_name: 'Inter Jump',
+        summary_email: 'info@inter-jump.com',
+        calls: [{
+          id: 'call-trunk',
+          caller: '+64211234567',
+          summary: 'Caller asked for a callback.',
+          summaryEmailStatus: 'pending',
+          timeIso: '2027-01-02T04:53:00.000Z'
+        }]
+      }
+    }));
+    const waiting = await serverModule.sendPendingCallSummaryEmail('+19452125796', 'call-trunk');
+    assert.equal(waiting.reason, 'waiting-for-recording');
+    assert.equal(sent.length, 0);
+    await serverModule.flushPendingSummaryEmails('+19452125796', { allowWithoutRecording: true });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.to[0].email, 'info@inter-jump.com');
+    assert.equal(sent[0].body.attachment, undefined);
+    assert.match(sent[0].body.subject, /Inter Jump/);
+    assert.equal(readCustomers()['+19452125796'].calls[0].summaryEmailStatus, 'sent');
+  });
+
+  it('resumes a pending summary email that is older than the fallback window', async () => {
+    fs.writeFileSync(customersFile, JSON.stringify({
+      '+15550004777': {
+        business_name: 'Resume Co',
+        summary_email: 'desk@resume.test',
+        calls: [{
+          id: 'call-resume',
+          summary: 'Please call back.',
+          summaryEmailStatus: 'pending',
+          timeIso: '2027-01-01T00:00:00.000Z'
+        }]
+      }
+    }));
+    const resumed = await serverModule.resumePendingSummaryEmails();
+    assert.equal(resumed, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].body.to[0].email, 'desk@resume.test');
+    assert.equal(readCustomers()['+15550004777'].calls[0].summaryEmailStatus, 'sent');
+  });
+
   it('logs Brevo failures without throwing', async () => {
     serverModule.setBrevoFetchForTests(async () => {
       throw new Error('brevo down');
