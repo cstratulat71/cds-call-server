@@ -585,9 +585,11 @@ describe('Supabase persistence and login', () => {
     assert.equal(portal.status, 200);
     assert.match(portal.body, /Play/);
     assert.match(portal.body, /Delete/);
+    assert.match(portal.body, /btn-play/);
     assert.match(portal.body, /Full transcript/);
     assert.match(portal.body, /keep this call/);
-    assert.match(portal.body, /\/recordings\/REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/);
+    assert.match(portal.body, /href="\/recordings\/REaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/);
+    assert.match(portal.body, /target="_blank"/);
 
     const deleted = await formRequest(
       port,
@@ -706,7 +708,9 @@ describe('Supabase persistence and login', () => {
     assert.equal(view.status, 200);
     assert.match(view.body, /Play/);
     assert.match(view.body, /Delete/);
+    assert.match(view.body, /btn-play/);
     assert.match(view.body, /keep jump call/);
+    assert.match(view.body, /href="\/recordings\/REeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"/);
 
     const deleted = await formRequest(
       port,
