@@ -34,6 +34,7 @@ const WEBSITE_INVALID_ERROR = 'Please enter a valid website address, such as htt
 const SUMMARY_EMAIL_INVALID_ERROR = 'Please enter a valid email address for call summaries.';
 const SUMMARY_EMAIL_MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const SUMMARY_EMAIL_FALLBACK_MS = 11 * 60 * 1000;
+const RECORDING_DOWNLOAD_TIMEOUT_MS = 15000;
 const DEFAULT_EMAIL_FROM = 'hello@cdscalls.com';
 const DEFAULT_EMAIL_FROM_NAME = 'CDS Call Services';
 const DEFAULT_PORTAL_BASE_URL = 'https://cds-call-server.onrender.com';
@@ -522,6 +523,11 @@ function logStartupWarnings() {
   }
   if (!stripeWebhookSecret()) {
     console.warn('WARNING: STRIPE_WEBHOOK_SECRET is not set. POST /stripe-webhook will return 503.');
+  }
+  if (!brevoApiKey()) {
+    console.warn('WARNING: BREVO_API_KEY is not set. Call summary emails will be skipped.');
+  } else {
+    console.log('Call summary emails enabled');
   }
 }
 function createSession(email) {
@@ -1901,11 +1907,17 @@ async function lookupAndAttachRecordings(number) {
 }
 function scheduleRecordingLookup(number) {
   number = canonicalCustomerNumber(number);
-  for (const delay of LOOKUP_DELAYS_MS) {
+  LOOKUP_DELAYS_MS.forEach((delay, index) => {
+    const lastLookup = index === LOOKUP_DELAYS_MS.length - 1;
     setTimeout(() => {
-      lookupAndAttachRecordings(number).catch(err => console.error('Recording lookup failed for', number, err.message || err));
+      lookupAndAttachRecordings(number)
+        .catch(err => console.error('Recording lookup failed for', number, err.message || err))
+        .finally(() => {
+          flushPendingSummaryEmails(number, { allowWithoutRecording: lastLookup })
+            .catch(err => console.error('Summary email flush failed', number, err.message || err));
+        });
     }, delay);
-  }
+  });
   console.log('Scheduled recording lookups for', number, 'at 60s, 3min, 10min');
 }
 function streamTwilioRecording(recordingSid, clientRes, redirectsLeft = 3, mediaUrl) {
@@ -2057,7 +2069,7 @@ function buildCallSummaryEmail({ customer, call, attachmentIncluded }) {
 }
 function downloadTwilioRecordingMp3(recordingSid, redirectsLeft = 3, mediaUrl) {
   if (recordingDownloadOverride) return Promise.resolve(recordingDownloadOverride(recordingSid));
-  return new Promise((resolve, reject) => {
+  return new Promise(resolve => {
     if (!recordingSid || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) {
       return resolve(null);
     }
@@ -2066,16 +2078,25 @@ function downloadTwilioRecordingMp3(recordingSid, redirectsLeft = 3, mediaUrl) {
       : new URL(`https://api.twilio.com/2010-04-01/Accounts/${TWILIO_ACCOUNT_SID}/Recordings/${recordingSid}.mp3`);
     const headers = url.hostname === 'api.twilio.com' ? { Authorization: twilioAuthHeader() } : {};
     const client = url.protocol === 'http:' ? http : https;
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
     const req = client.request({ hostname: url.hostname, path: url.pathname + url.search, method: 'GET', headers }, twilioRes => {
       if ([301, 302, 303, 307, 308].includes(twilioRes.statusCode) && twilioRes.headers.location && redirectsLeft > 0) {
         twilioRes.resume();
         const next = new URL(twilioRes.headers.location, url).toString();
+        clearTimeout(timer);
+        settled = true;
         return resolve(downloadTwilioRecordingMp3(recordingSid, redirectsLeft - 1, next));
       }
       if (twilioRes.statusCode !== 200) {
         twilioRes.resume();
         console.error('Twilio recording download failed', recordingSid, twilioRes.statusCode);
-        return resolve(null);
+        return finish(null);
       }
       const chunks = [];
       let size = 0;
@@ -2090,13 +2111,18 @@ function downloadTwilioRecordingMp3(recordingSid, redirectsLeft = 3, mediaUrl) {
         if (!tooLarge) chunks.push(chunk);
       });
       twilioRes.on('end', () => {
-        if (tooLarge) return resolve({ tooLarge: true, buffer: null });
-        resolve({ tooLarge: false, buffer: Buffer.concat(chunks) });
+        if (tooLarge) return finish({ tooLarge: true, buffer: null });
+        finish({ tooLarge: false, buffer: Buffer.concat(chunks) });
       });
     });
+    const timer = setTimeout(() => {
+      console.error('Twilio recording download timed out', recordingSid);
+      req.destroy();
+      finish(null);
+    }, RECORDING_DOWNLOAD_TIMEOUT_MS);
     req.on('error', err => {
       console.error('Twilio recording download error', recordingSid, err.message || err);
-      resolve(null);
+      finish(null);
     });
     req.end();
   });
@@ -2125,10 +2151,13 @@ async function sendBrevoEmail({ to, subject, text, html, attachment }) {
     body: JSON.stringify(payload)
   });
   const body = typeof res.text === 'function' ? await res.text() : '';
-  if (!res.ok && !(res.status >= 200 && res.status < 300)) {
-    throw new Error(`Brevo send failed (${res.status}) ${body}`);
+  const status = res.status || 0;
+  if (!res.ok && !(status >= 200 && status < 300)) {
+    console.error('Summary email Brevo status', status, 'error body', body);
+    throw new Error(`Brevo send failed (${status}) ${body}`);
   }
-  return { sent: true };
+  console.log('Summary email Brevo status', status, body ? `body ${body}` : 'body empty');
+  return { sent: true, status };
 }
 function summaryEmailTimerKey(number, callId) {
   return `${canonicalCustomerNumber(number) || number}:${callId || ''}`;
@@ -2143,18 +2172,29 @@ function scheduleSummaryEmailFallback(number, callId) {
   }, SUMMARY_EMAIL_FALLBACK_MS);
   SUMMARY_EMAIL_TIMERS.set(key, timer);
 }
+function logSummaryEmailDecision(decision, details = {}) {
+  console.log('Summary email decision', decision, details);
+}
 async function sendPendingCallSummaryEmail(number, callId, { allowWithoutRecording = false } = {}) {
   number = canonicalCustomerNumber(number);
-  if (!number || !callId) return { sent: false, reason: 'missing-call' };
+  if (!number || !callId) {
+    logSummaryEmailDecision('missing-call', { number: number || '', callId: callId || '' });
+    return { sent: false, reason: 'missing-call' };
+  }
   const customer = (await loadCustomer(number)) || {};
   const calls = Array.isArray(customer.calls) ? customer.calls : [];
   const call = calls.find(entry => callStableId(entry) === callId || (entry && entry.id && String(entry.id) === String(callId)));
-  if (!call) return { sent: false, reason: 'missing-call' };
+  if (!call) {
+    logSummaryEmailDecision('missing-call', { number, callId });
+    return { sent: false, reason: 'missing-call' };
+  }
   if (call.summaryEmailStatus === 'sent' || call.summaryEmailStatus === 'skipped') {
+    logSummaryEmailDecision(call.summaryEmailStatus === 'sent' ? 'already-sent' : 'already-skipped', { number, callId });
     return { sent: false, reason: call.summaryEmailStatus };
   }
   const to = customerSummaryEmail(customer);
   if (!to) {
+    logSummaryEmailDecision('skipped-no-address', { number, callId });
     await updateCustomer(number, current => {
       const match = (current.calls || []).find(entry => callStableId(entry) === callId || (entry && entry.id && String(entry.id) === String(callId)));
       if (match) match.summaryEmailStatus = 'skipped';
@@ -2163,15 +2203,17 @@ async function sendPendingCallSummaryEmail(number, callId, { allowWithoutRecordi
     return { sent: false, reason: 'no-email' };
   }
   if (!brevoApiKey()) {
-    console.log('Summary email skipped; BREVO_API_KEY missing');
+    logSummaryEmailDecision('skipped-no-key', { number, callId, to });
     return { sent: false, reason: 'missing-key' };
   }
   const hasSummary = call.summary && call.summary !== '(no summary)';
   const hasRecording = Boolean(recordingSidFromCall(call));
   if (!hasSummary && !(call.transferred && hasRecording)) {
+    logSummaryEmailDecision('waiting-for-summary', { number, callId });
     return { sent: false, reason: 'waiting-for-summary' };
   }
   if (!hasRecording && !allowWithoutRecording) {
+    logSummaryEmailDecision('waiting-for-recording', { number, callId, to });
     return { sent: false, reason: 'waiting-for-recording' };
   }
   let attachment = null;
@@ -2192,6 +2234,7 @@ async function sendPendingCallSummaryEmail(number, callId, { allowWithoutRecordi
     }
   }
   const message = buildCallSummaryEmail({ customer, call, attachmentIncluded });
+  logSummaryEmailDecision('sending', { number, callId, to, attached: attachmentIncluded });
   try {
     await sendBrevoEmail({
       to,
@@ -2219,22 +2262,47 @@ async function sendPendingCallSummaryEmail(number, callId, { allowWithoutRecordi
 }
 async function queueCallSummaryEmail(number, call) {
   try {
-    if (!call) return;
+    if (!call) {
+      logSummaryEmailDecision('missing-call', { number: number || '', callId: '' });
+      return;
+    }
     const callId = callStableId(call) || call.id;
-    if (!callId) return;
+    if (!callId) {
+      logSummaryEmailDecision('missing-call', { number: number || '', callId: '' });
+      return;
+    }
+    logSummaryEmailDecision('queued', { number, callId });
     scheduleSummaryEmailFallback(number, callId);
     await sendPendingCallSummaryEmail(number, callId, { allowWithoutRecording: false });
   } catch (err) {
     console.error('Summary email queue failed', number, err.message || err);
   }
 }
-async function flushPendingSummaryEmails(number) {
+async function flushPendingSummaryEmails(number, { allowWithoutRecording = false } = {}) {
   const customer = (await loadCustomer(number)) || {};
   for (const call of Array.isArray(customer.calls) ? customer.calls : []) {
     if (call && call.summaryEmailStatus === 'pending') {
-      await sendPendingCallSummaryEmail(number, callStableId(call) || call.id, { allowWithoutRecording: false });
+      await sendPendingCallSummaryEmail(number, callStableId(call) || call.id, { allowWithoutRecording });
     }
   }
+}
+async function resumePendingSummaryEmails() {
+  const customers = await loadCustomers();
+  let resumed = 0;
+  for (const [number, data] of Object.entries(customers || {})) {
+    for (const call of Array.isArray(data && data.calls) ? data.calls : []) {
+      if (!call || call.summaryEmailStatus !== 'pending') continue;
+      const callId = callStableId(call) || call.id;
+      if (!callId) continue;
+      const ageMs = Date.now() - (Date.parse(call.timeIso || '') || 0);
+      const allowWithoutRecording = Boolean(recordingSidFromCall(call)) || ageMs >= SUMMARY_EMAIL_FALLBACK_MS;
+      if (!allowWithoutRecording) scheduleSummaryEmailFallback(number, callId);
+      await sendPendingCallSummaryEmail(number, callId, { allowWithoutRecording });
+      resumed += 1;
+    }
+  }
+  if (resumed) console.log('Resumed pending summary emails', resumed);
+  return resumed;
 }
 
 function layout(title, content, email, user) {
@@ -3160,7 +3228,10 @@ if (require.main === module) {
   normalizeStoredCustomers()
     .catch(err => console.error('Customer number normalization failed', err.message || err))
     .finally(() => {
-      server.listen(PORT, () => console.log(`Professional portal on port ${PORT}`));
+      server.listen(PORT, () => {
+        console.log(`Professional portal on port ${PORT}`);
+        resumePendingSummaryEmails().catch(err => console.error('Pending summary email resume failed', err.message || err));
+      });
     });
 }
 
@@ -3204,6 +3275,8 @@ module.exports = {
   buildCallSummaryEmail,
   sendPendingCallSummaryEmail,
   queueCallSummaryEmail,
+  flushPendingSummaryEmails,
+  resumePendingSummaryEmails,
   extractCallerNumber,
   setBrevoFetchForTests,
   setRecordingDownloadForTests,
