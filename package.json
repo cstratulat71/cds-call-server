@@ -7,6 +7,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "stripe": "^23.4.0",
     "ws": "^8.18.0"
   }
 }

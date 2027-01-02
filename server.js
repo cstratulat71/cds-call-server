@@ -4,6 +4,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const Stripe = require('stripe');
 
 const PORT = process.env.PORT || 3000;
 const XAI_API_KEY = process.env.XAI_API_KEY;
@@ -23,6 +24,42 @@ const DATA_FILE = path.join(process.cwd(), 'customers.json'); // local fallback 
 const SESSIONS = new Map();
 const ACTIVE_CALLS = new Map();
 const CUSTOMER_LOCKS = new Map();
+const PENDING_LOCKS = new Map();
+const CHECKOUT_RATE = new Map();
+const PENDING_FILE = path.join(process.cwd(), 'pending-signups.json');
+const CHECKOUT_SUCCESS_URL = 'https://cdscalls.com/?signup=success';
+const CHECKOUT_CANCEL_URL = 'https://cdscalls.com/?signup=cancelled#packages';
+const CHECKOUT_ORIGIN = 'https://cdscalls.com';
+const DEFAULT_FORMSPREE_SIGNUP_URL = 'https://formspree.io/f/xkjbylpn';
+const SIGNUP_SUBJECT = 'New signup — CDS';
+const CHECKOUT_BODY_LIMIT = 32 * 1024;
+const WEBHOOK_BODY_LIMIT = 1024 * 1024;
+const CHECKOUT_RATE_WINDOW_MS = 10 * 60 * 1000;
+const CHECKOUT_RATE_MAX = 20;
+const SIGNUP_FIELD_LIMITS = {
+  plan: 80,
+  implementation_model: 120,
+  name: 120,
+  business_name: 160,
+  business_address: 300,
+  industry: 120,
+  email: 254,
+  phone: 40,
+  business_phone: 40,
+  summary_mobile: 40,
+  summary_email: 254,
+  transfer_number: 40,
+  website: 300,
+  services: 2000,
+  excluded_jobs: 2000,
+  service_area: 500,
+  greeting: 2000,
+  ai_notes: 4000,
+  _subject: 200
+};
+const SIGNUP_DEFAULT_FIELD_LIMIT = 2000;
+let stripeClient = null;
+let stripeClientOverride = null;
 
 function supabaseUrl() {
   return process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL;
@@ -455,6 +492,12 @@ function logStartupWarnings() {
   if (!adminPassword()) {
     console.warn('WARNING: ADMIN_PASSWORD is not set. Admin login is disabled.');
   }
+  if (!stripeCheckoutConfigured()) {
+    console.warn('WARNING: Stripe checkout is not configured. POST /checkout will return 503 until STRIPE_SECRET_KEY, STRIPE_PRICE_STARTER, STRIPE_PRICE_BUSY, and STRIPE_PRICE_PRO are set.');
+  }
+  if (!stripeWebhookSecret()) {
+    console.warn('WARNING: STRIPE_WEBHOOK_SECRET is not set. POST /stripe-webhook will return 503.');
+  }
 }
 function createSession(email) {
   const token = crypto.randomBytes(24).toString('hex');
@@ -676,6 +719,393 @@ function parseForm(raw) {
     body[k] = v;
   }
   return body;
+}
+
+function stripeSecretKey() {
+  return String(process.env.STRIPE_SECRET_KEY || '').trim();
+}
+function stripeWebhookSecret() {
+  return String(process.env.STRIPE_WEBHOOK_SECRET || '').trim();
+}
+function stripePriceIds() {
+  return {
+    starter: String(process.env.STRIPE_PRICE_STARTER || '').trim(),
+    busy: String(process.env.STRIPE_PRICE_BUSY || '').trim(),
+    pro: String(process.env.STRIPE_PRICE_PRO || '').trim()
+  };
+}
+function stripeCheckoutConfigured() {
+  const prices = stripePriceIds();
+  return Boolean(stripeSecretKey() && prices.starter && prices.busy && prices.pro);
+}
+function setStripeClientForTests(client) {
+  stripeClientOverride = client || null;
+  stripeClient = null;
+}
+function getStripeClient() {
+  if (stripeClientOverride) return stripeClientOverride;
+  const key = stripeSecretKey();
+  if (!key) return null;
+  if (!stripeClient) stripeClient = new Stripe(key);
+  return stripeClient;
+}
+function formspreeSignupUrl() {
+  return String(process.env.FORMSPREE_SIGNUP_URL || DEFAULT_FORMSPREE_SIGNUP_URL).trim();
+}
+function randomLetters(count = 8) {
+  const letters = 'abcdefghijklmnopqrstuvwxyz';
+  let out = '';
+  for (let i = 0; i < count; i++) out += letters[crypto.randomInt(letters.length)];
+  return out;
+}
+function mapPlanToPriceId(plan) {
+  const text = String(plan || '').trim().toLowerCase();
+  if (!text) return '';
+  const prices = stripePriceIds();
+  if (/\bstarter\b/.test(text)) return prices.starter;
+  if (/\bbusy\b/.test(text)) return prices.busy;
+  if (/\bpro\b/.test(text)) return prices.pro;
+  return '';
+}
+function clientIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+function checkoutRateLimited(ip) {
+  const now = Date.now();
+  const recent = (CHECKOUT_RATE.get(ip) || []).filter(ts => now - ts < CHECKOUT_RATE_WINDOW_MS);
+  if (recent.length >= CHECKOUT_RATE_MAX) {
+    CHECKOUT_RATE.set(ip, recent);
+    return true;
+  }
+  recent.push(now);
+  CHECKOUT_RATE.set(ip, recent);
+  return false;
+}
+function applyCheckoutCors(req, res) {
+  const origin = String(req.headers.origin || '');
+  if (origin === CHECKOUT_ORIGIN) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+  }
+}
+function wantsJson(req) {
+  const accept = String(req.headers.accept || '');
+  const type = String(req.headers['content-type'] || '');
+  return type.includes('application/json') || accept.includes('application/json');
+}
+function readLimitedBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > limit) {
+        const err = new Error('payload too large');
+        err.status = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+function stringifySignupValue(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return '';
+}
+function normalizeSignupPayload(input) {
+  const source = input && typeof input === 'object' ? input : {};
+  const payload = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (!key || key.length > 80) {
+      const err = new Error('invalid field');
+      err.status = 400;
+      throw err;
+    }
+    const text = stringifySignupValue(value).trim();
+    const limit = SIGNUP_FIELD_LIMITS[key] || SIGNUP_DEFAULT_FIELD_LIMIT;
+    if (text.length > limit) {
+      const err = new Error(`${key} is too long`);
+      err.status = 400;
+      throw err;
+    }
+    payload[key] = text;
+  }
+  return payload;
+}
+function validateSignupPayload(payload) {
+  const required = ['plan', 'email', 'business_name', 'name'];
+  for (const field of required) {
+    if (!String(payload[field] || '').trim()) return `${field} is required`;
+  }
+  const email = normalizeEmail(payload.email);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'email is invalid';
+  if (!mapPlanToPriceId(payload.plan)) return 'plan is invalid';
+  return '';
+}
+function loadLocalPendingSignups() {
+  try { return JSON.parse(fs.readFileSync(PENDING_FILE, 'utf8')); } catch { return {}; }
+}
+function saveLocalPendingSignups(data) {
+  fs.writeFileSync(PENDING_FILE, JSON.stringify(data, null, 2));
+}
+async function sbPendingRequest(pathAndQuery, opts = {}) {
+  const res = await fetch(`${supabaseUrl()}/rest/v1/pending_signups${pathAndQuery}`, {
+    ...opts,
+    headers: sbHeaders(opts.headers || {})
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    console.error('Supabase pending_signups request failed', res.status, body);
+    throw new Error(`Supabase pending signup request failed (${res.status})`);
+  }
+  if (!body) return [];
+  try { return JSON.parse(body); } catch (err) {
+    console.error('Supabase pending_signups parse failed', err.message || err, body);
+    throw new Error('Supabase pending signup read failed (invalid JSON)');
+  }
+}
+async function savePendingSignup(record) {
+  const row = {
+    id: record.id,
+    email: normalizeEmail(record.email),
+    payload: record.payload || {},
+    status: record.status || 'pending',
+    stripe_customer_id: record.stripe_customer_id || null,
+    stripe_subscription_id: record.stripe_subscription_id || null,
+    billing_status: record.billing_status || null,
+    forwarded_at: record.forwarded_at || null,
+    created_at: record.created_at || new Date().toISOString(),
+    updated_at: new Date().toISOString()
+  };
+  if (supabaseEnabled()) {
+    await sbPendingRequest('?on_conflict=id', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=minimal'
+      },
+      body: JSON.stringify(row)
+    });
+    return row;
+  }
+  const all = loadLocalPendingSignups();
+  all[row.id] = row;
+  saveLocalPendingSignups(all);
+  return row;
+}
+async function loadPendingSignup(id) {
+  if (!id) return null;
+  if (supabaseEnabled()) {
+    const rows = await sbPendingRequest(`?id=eq.${encodeURIComponent(id)}&select=*`);
+    return Array.isArray(rows) ? (rows[0] || null) : null;
+  }
+  return loadLocalPendingSignups()[id] || null;
+}
+async function findPendingSignupByEmail(email) {
+  const wanted = normalizeEmail(email);
+  if (!wanted) return null;
+  if (supabaseEnabled()) {
+    const rows = await sbPendingRequest(`?email=eq.${encodeURIComponent(wanted)}&select=*&order=created_at.desc&limit=5`);
+    const list = Array.isArray(rows) ? rows : [];
+    return list.find(row => row && row.stripe_customer_id) || list[0] || null;
+  }
+  const matches = Object.values(loadLocalPendingSignups())
+    .filter(row => row && normalizeEmail(row.email) === wanted)
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return matches.find(row => row.stripe_customer_id) || matches[0] || null;
+}
+async function findPendingSignupByStripe({ customerId, subscriptionId }) {
+  if (supabaseEnabled()) {
+    if (customerId) {
+      const rows = await sbPendingRequest(`?stripe_customer_id=eq.${encodeURIComponent(customerId)}&select=*&limit=1`);
+      if (Array.isArray(rows) && rows[0]) return rows[0];
+    }
+    if (subscriptionId) {
+      const rows = await sbPendingRequest(`?stripe_subscription_id=eq.${encodeURIComponent(subscriptionId)}&select=*&limit=1`);
+      if (Array.isArray(rows) && rows[0]) return rows[0];
+    }
+    return null;
+  }
+  for (const row of Object.values(loadLocalPendingSignups())) {
+    if (!row) continue;
+    if (customerId && row.stripe_customer_id === customerId) return row;
+    if (subscriptionId && row.stripe_subscription_id === subscriptionId) return row;
+  }
+  return null;
+}
+async function withPendingLock(id, fn) {
+  const lockKey = String(id || '');
+  const previous = PENDING_LOCKS.get(lockKey) || Promise.resolve();
+  let release;
+  const current = new Promise(resolve => { release = resolve; });
+  const queued = previous.then(() => current, () => current);
+  PENDING_LOCKS.set(lockKey, queued);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (PENDING_LOCKS.get(lockKey) === queued) PENDING_LOCKS.delete(lockKey);
+  }
+}
+async function findCustomerByStripe({ customerId, subscriptionId }) {
+  const customers = await loadCustomers();
+  for (const [number, data] of Object.entries(customers || {})) {
+    if (!data || typeof data !== 'object') continue;
+    if (customerId && data.stripe_customer_id === customerId) {
+      return { number: canonicalCustomerNumber(number) || number, data };
+    }
+    if (subscriptionId && data.stripe_subscription_id === subscriptionId) {
+      return { number: canonicalCustomerNumber(number) || number, data };
+    }
+  }
+  return null;
+}
+async function linkBillingToCustomerRecord(number, data, billing) {
+  if (!number || !billing || !billing.stripe_customer_id) return data;
+  const next = {
+    ...(data && typeof data === 'object' ? data : {}),
+    stripe_customer_id: billing.stripe_customer_id,
+    stripe_subscription_id: billing.stripe_subscription_id || (data && data.stripe_subscription_id) || '',
+    billing_status: billing.billing_status || (data && data.billing_status) || 'trialing'
+  };
+  if (!next.calls) next.calls = [];
+  await saveCustomer(number, next);
+  return next;
+}
+async function attachBillingToCustomer(number, data) {
+  const current = data && typeof data === 'object' ? data : {};
+  if (current.stripe_customer_id) return current;
+  const login = customerLogin(current);
+  const email = (login && login.email) || normalizeEmail(current.email || current.summary_email);
+  if (!email) return current;
+  const pending = await findPendingSignupByEmail(email);
+  if (!pending || !pending.stripe_customer_id) return current;
+  return linkBillingToCustomerRecord(number, current, pending);
+}
+async function flagBillingStatus({ customerId, subscriptionId, status, logLabel }) {
+  console.log(logLabel, { customerId: customerId || '', subscriptionId: subscriptionId || '', status });
+  const customer = await findCustomerByStripe({ customerId, subscriptionId });
+  if (customer) {
+    await updateCustomer(customer.number, existing => ({
+      ...existing,
+      billing_status: status,
+      stripe_customer_id: existing.stripe_customer_id || customerId || '',
+      stripe_subscription_id: existing.stripe_subscription_id || subscriptionId || '',
+      calls: existing.calls || []
+    }));
+    return;
+  }
+  const pending = await findPendingSignupByStripe({ customerId, subscriptionId });
+  if (pending) {
+    await savePendingSignup({ ...pending, billing_status: status });
+  }
+}
+function stripeObjectId(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && value.id) return String(value.id);
+  return '';
+}
+function invoiceSubscriptionId(invoice) {
+  if (!invoice || typeof invoice !== 'object') return '';
+  const parent = invoice.parent && invoice.parent.subscription_details;
+  return stripeObjectId(invoice.subscription)
+    || stripeObjectId(parent && parent.subscription)
+    || '';
+}
+async function forwardSignupToFormspree(pending, stripeCustomerId, stripeSubscriptionId) {
+  const payload = pending && pending.payload && typeof pending.payload === 'object' ? pending.payload : {};
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(payload)) {
+    if (key === '_subject') continue;
+    params.set(key, stringifySignupValue(value));
+  }
+  params.set('_subject', SIGNUP_SUBJECT);
+  params.set('stripe_customer_id', stripeCustomerId || '');
+  params.set('stripe_subscription_id', stripeSubscriptionId || '');
+  const res = await fetch(formspreeSignupUrl(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json'
+    },
+    body: params.toString()
+  });
+  const body = await readResponseBody(res);
+  if (!res.ok) {
+    console.error('Formspree signup forward failed', res.status, body);
+    throw new Error(`Formspree forward failed (${res.status})`);
+  }
+}
+async function handleCheckoutCompleted(session) {
+  const pendingId = String(
+    (session && session.client_reference_id)
+    || (session && session.metadata && (session.metadata.pending_id || session.metadata.pending_signup_id))
+    || ''
+  ).trim();
+  if (!pendingId) {
+    console.error('checkout.session.completed missing pending id', session && session.id);
+    return;
+  }
+  if (session && session.payment_status === 'unpaid') {
+    console.log('checkout.session.completed still unpaid; waiting for payment', session.id);
+    return;
+  }
+  await withPendingLock(pendingId, async () => {
+    const pending = await loadPendingSignup(pendingId);
+    if (!pending) {
+      console.error('Pending signup not found for checkout session', pendingId, session && session.id);
+      throw new Error('pending signup not found');
+    }
+    const stripeCustomerId = stripeObjectId(session.customer) || pending.stripe_customer_id || '';
+    const stripeSubscriptionId = stripeObjectId(session.subscription) || pending.stripe_subscription_id || '';
+    const billingStatus = pending.billing_status || 'trialing';
+    const updated = await savePendingSignup({
+      ...pending,
+      status: pending.forwarded_at ? pending.status : 'paid',
+      stripe_customer_id: stripeCustomerId,
+      stripe_subscription_id: stripeSubscriptionId,
+      billing_status: billingStatus
+    });
+    const existingCustomer = await findCustomerByLoginEmail(updated.email);
+    if (existingCustomer) {
+      await linkBillingToCustomerRecord(existingCustomer.number, existingCustomer.data, updated);
+    }
+    if (updated.forwarded_at) {
+      console.log('Signup already forwarded to Formspree', pendingId);
+      return;
+    }
+    await forwardSignupToFormspree(updated, stripeCustomerId, stripeSubscriptionId);
+    await savePendingSignup({
+      ...updated,
+      status: 'forwarded',
+      forwarded_at: new Date().toISOString()
+    });
+    console.log('Forwarded paid signup to Formspree', pendingId);
+  });
+}
+function publicBaseUrl(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+  return `${proto}://${req.headers.host}`;
+}
+function billingPortalLinkHtml(user, customer) {
+  if (!user || user.role !== 'customer') return '';
+  if (!getStripeClient()) return '';
+  if (!customer || !customer.stripe_customer_id) return '';
+  return `<p><a class="btn" href="/billing-portal">Manage billing</a></p>`;
+}
+function resetCheckoutRateLimitForTests() {
+  CHECKOUT_RATE.clear();
 }
 
 // Recordings are linked by Twilio CallSid -> called number -> the matching portal call.
@@ -1042,6 +1472,149 @@ const server = http.createServer(async (req, res) => {
 
   // reset-admin removed for security
 
+  if (path === '/checkout' && req.method === 'OPTIONS') {
+    applyCheckoutCors(req, res);
+    res.writeHead(204);
+    return res.end();
+  }
+
+  if (path === '/checkout' && req.method === 'POST') {
+    applyCheckoutCors(req, res);
+    const json = wantsJson(req);
+    const sendCheckoutError = (status, message) => {
+      if (json) {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: message }));
+      }
+      res.writeHead(status, { 'Content-Type': 'text/plain' });
+      return res.end(message);
+    };
+    if (!stripeCheckoutConfigured() || !getStripeClient()) {
+      return sendCheckoutError(503, 'Stripe billing is not configured');
+    }
+    if (checkoutRateLimited(clientIp(req))) {
+      return sendCheckoutError(429, 'Too many signup attempts. Please try again later.');
+    }
+    let raw;
+    try {
+      raw = await readLimitedBody(req, CHECKOUT_BODY_LIMIT);
+    } catch (err) {
+      return sendCheckoutError(err.status || 400, err.status === 413 ? 'payload too large' : 'invalid request');
+    }
+    let parsed = {};
+    const contentType = String(req.headers['content-type'] || '');
+    try {
+      if (contentType.includes('application/json')) parsed = JSON.parse(raw.toString('utf8') || '{}');
+      else parsed = parseForm(raw.toString('utf8'));
+    } catch {
+      return sendCheckoutError(400, 'invalid request body');
+    }
+    let payload;
+    try {
+      payload = normalizeSignupPayload(parsed);
+    } catch (err) {
+      return sendCheckoutError(err.status || 400, err.message || 'invalid request');
+    }
+    const validationError = validateSignupPayload(payload);
+    if (validationError) return sendCheckoutError(400, validationError);
+    const priceId = mapPlanToPriceId(payload.plan);
+    if (!priceId) return sendCheckoutError(503, 'Stripe billing is not configured');
+    const pendingId = crypto.randomBytes(16).toString('hex');
+    try {
+      await savePendingSignup({
+        id: pendingId,
+        email: payload.email,
+        payload,
+        status: 'pending',
+        created_at: new Date().toISOString()
+      });
+    } catch (err) {
+      console.error('Pending signup save failed', err.message || err);
+      return sendCheckoutError(500, 'Unable to store signup');
+    }
+    try {
+      const session = await getStripeClient().checkout.sessions.create({
+        mode: 'subscription',
+        line_items: [{ price: priceId, quantity: 1 }],
+        subscription_data: {
+          trial_period_days: 14,
+          metadata: { pending_id: pendingId }
+        },
+        payment_method_collection: 'always',
+        customer_email: normalizeEmail(payload.email),
+        client_reference_id: pendingId,
+        metadata: { pending_id: pendingId },
+        success_url: CHECKOUT_SUCCESS_URL,
+        cancel_url: CHECKOUT_CANCEL_URL,
+        integration_identifier: `cds_website_signup_${randomLetters(8)}`
+      });
+      if (!session || !session.url) {
+        console.error('Stripe Checkout Session missing url', session && session.id);
+        return sendCheckoutError(502, 'Unable to start checkout');
+      }
+      if (json) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ url: session.url }));
+      }
+      res.writeHead(303, { Location: session.url });
+      return res.end();
+    } catch (err) {
+      console.error('Checkout session create failed', err.message || err);
+      return sendCheckoutError(502, 'Unable to start checkout');
+    }
+  }
+
+  if (path === '/stripe-webhook' && req.method === 'POST') {
+    if (!stripeWebhookSecret()) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      return res.end('Stripe webhook is not configured');
+    }
+    const stripe = getStripeClient() || Stripe;
+    let raw;
+    try {
+      raw = await readLimitedBody(req, WEBHOOK_BODY_LIMIT);
+    } catch (err) {
+      res.writeHead(err.status || 400, { 'Content-Type': 'text/plain' });
+      return res.end(err.status === 413 ? 'payload too large' : 'invalid request');
+    }
+    const signature = req.headers['stripe-signature'];
+    let event;
+    try {
+      event = stripe.webhooks.constructEvent(raw, signature, stripeWebhookSecret());
+    } catch (err) {
+      console.error('Stripe webhook signature verification failed', err.message || err);
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('invalid signature');
+    }
+    try {
+      if (event.type === 'checkout.session.completed') {
+        await handleCheckoutCompleted(event.data && event.data.object);
+      } else if (event.type === 'customer.subscription.deleted') {
+        const subscription = event.data && event.data.object || {};
+        await flagBillingStatus({
+          customerId: stripeObjectId(subscription.customer),
+          subscriptionId: stripeObjectId(subscription.id),
+          status: 'canceled',
+          logLabel: 'Stripe subscription deleted'
+        });
+      } else if (event.type === 'invoice.payment_failed') {
+        const invoice = event.data && event.data.object || {};
+        await flagBillingStatus({
+          customerId: stripeObjectId(invoice.customer),
+          subscriptionId: invoiceSubscriptionId(invoice),
+          status: 'past_due',
+          logLabel: 'Stripe invoice payment failed'
+        });
+      }
+    } catch (err) {
+      console.error('Stripe webhook handling failed', event && event.type, err.message || err);
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      return res.end('webhook handling failed');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end('ok');
+  }
+
   if (path === '/login' && req.method === 'GET') {
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Login', `<div class="card" style="max-width:400px;margin:80px auto;"><h2>Log in</h2>
@@ -1291,21 +1864,64 @@ const server = http.createServer(async (req, res) => {
 
   if (path === '/portal' || path === '/') {
     let calls = [];
+    let customerRecord = {};
     if (user.role === 'admin') {
       calls = Object.entries(data).flatMap(([num, c]) => (c.calls||[]).map(call => ({...call, number:num, business: c.business_name||num})));
     } else if (user.number) {
       const match = findCustomerEntry(data, user.number);
-      const c = (match && match.data) || {};
-      calls = (c.calls||[]).map(call => ({...call, number: canonicalCustomerNumber(user.number) || user.number, business: c.business_name||''}));
+      customerRecord = (match && match.data) || {};
+      try {
+        customerRecord = await attachBillingToCustomer(canonicalCustomerNumber(user.number) || user.number, customerRecord) || customerRecord;
+      } catch (err) {
+        console.error('Billing attach failed', err.message || err);
+      }
+      calls = (customerRecord.calls||[]).map(call => ({...call, number: canonicalCustomerNumber(user.number) || user.number, business: customerRecord.business_name||''}));
     }
     calls = calls.slice(0, 50);
     const rows = calls.map(c => {
       const transcript = c.transcript ? `<details><summary>Full transcript</summary><div style="white-space:pre-wrap;margin-top:8px;">${escapeHtml(c.transcript)}</div></details>` : '';
       return `<tr><td>${escapeHtml(c.time||'')}</td><td class="col-number">${escapeHtml(c.number||'')}</td><td class="col-business">${escapeHtml(c.business||'')}</td><td style="white-space:pre-wrap;">${escapeHtml(c.summary||'—')}${transcript}</td><td class="recording-cell">${recordingActionsHtml(c, c.number, '/portal')}</td></tr>`;
     }).join('');
-    const content = `<h1>Call history</h1><div class="card"><table class="calls-table"><thead><tr><th>Time</th><th class="col-number">Number</th><th class="col-business">Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="5">No calls yet</td></tr>'}</tbody></table></div>`;
+    const content = `${billingPortalLinkHtml(user, customerRecord)}<h1>Call history</h1><div class="card"><table class="calls-table"><thead><tr><th>Time</th><th class="col-number">Number</th><th class="col-business">Business</th><th>Summary</th><th>Recording</th></tr></thead><tbody>${rows||'<tr><td colspan="5">No calls yet</td></tr>'}</tbody></table></div>`;
     res.writeHead(200, {'Content-Type':'text/html'});
     return res.end(layout('Calls', content, session.email, user));
+  }
+
+  if (path === '/billing-portal' && req.method === 'GET') {
+    if (user.role !== 'customer' || !user.number) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      return res.end('Forbidden');
+    }
+    if (!stripeSecretKey() || !getStripeClient()) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      return res.end('Stripe billing is not configured');
+    }
+    let customer = (await loadCustomer(user.number)) || {};
+    try {
+      customer = await attachBillingToCustomer(canonicalCustomerNumber(user.number) || user.number, customer) || customer;
+    } catch (err) {
+      console.error('Billing attach failed', err.message || err);
+    }
+    if (!customer.stripe_customer_id) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('billing unavailable');
+    }
+    try {
+      const portalSession = await getStripeClient().billingPortal.sessions.create({
+        customer: customer.stripe_customer_id,
+        return_url: `${publicBaseUrl(req)}/portal`
+      });
+      if (!portalSession || !portalSession.url) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+        return res.end('Unable to start billing portal');
+      }
+      res.writeHead(303, { Location: portalSession.url });
+      return res.end();
+    } catch (err) {
+      console.error('Billing portal session create failed', err.message || err);
+      res.writeHead(502, { 'Content-Type': 'text/plain' });
+      return res.end('Unable to start billing portal');
+    }
   }
 
   if (path === '/settings' && req.method === 'GET') {
@@ -1626,5 +2242,9 @@ module.exports = {
   normalizeCustomerPhoneFields,
   parseForm,
   mergeCustomerRecords,
-  normalizeStoredCustomers
+  normalizeStoredCustomers,
+  mapPlanToPriceId,
+  setStripeClientForTests,
+  stripeCheckoutConfigured,
+  resetCheckoutRateLimitForTests
 };
